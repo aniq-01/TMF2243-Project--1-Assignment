@@ -7,7 +7,7 @@ int main(){
     cout << "hello world" << endl;
     cout << "hi bazil" << endl;
     cout << "bye bazil" << endl;
-    cout << "byebye bazil" << endl;
+    cout << "bye bye bazil" << endl;
     return 0;
 }
 
