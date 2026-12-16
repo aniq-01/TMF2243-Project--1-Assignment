@@ -113,6 +113,8 @@ class MFAToken(Token):
 
 
 class Audit:
+    _audit_storage = {}
+
     def __init__(
         self,
         log_id: str,
@@ -133,16 +135,44 @@ class Audit:
         self._performed_by: User | None = None      # performed by 1
 
     def log_change(self):
-        pass
+        if self._performed_by is None:
+            raise ValueError("Audit must have a user")
+        if not self._log_id or not self._target_record_id or not self._action_type:
+            raise ValueError("Missing audit details")
+        
+        if self._timestamp == None:
+            self._timestamp = datetime.now()
+
+        action = self._action_type.lower()
+        if any(word in action for word in ("password", "token", "mfa")):
+            self._previous_value = "[HIDDEN]"
+            self._new_value = "[HIDDEN]"
+
+        if self._log_id in Audit._audit_storage:
+            raise ValueError("Audit records cannot be overwritten")
+
+        Audit._audit_storage[self._log_id] = self
+    
+        self._performed_by._audit_logs.append(self)
 
     def view_change(self):
-        pass
-
+        user_id = self._performed_by._user_id if self._performed_by is not None else None
+        return {
+            "log_id": self._log_id,
+            "timestamp": self._timestamp,
+            "performed_by.user_id": user_id,
+            "ip_address": self._ip_address,
+            "action_type": self._action_type,
+            "target_record_id": self._target_record_id,
+            "previous_value": self._previous_value,
+            "new_value": self._new_value,
+        }
 
 class User:
-    def __init__(self, user_id: str, email: str):
+    def __init__(self, user_id: str, email: str, password: str):
         self._user_id = user_id
         self._email = email
+        self._password = password
         self._access_role: AccessRole | None = None  # assigned to 1
         self._tokens: list[Token] = []               # request 0..*
         self._audit_logs: list[Audit] = []           # performed by 0..*
