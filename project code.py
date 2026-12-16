@@ -430,8 +430,17 @@ class AuthorisedHRPersonnel(User):
         if old_status == EmployeeStatus.TERMINATED:
             raise ValueError("A terminated employee's status cannot change")
 
+        if new_status == EmployeeStatus.TERMINATED and any(
+                e._supervisor is employee and e._employee_status != EmployeeStatus.TERMINATED
+                for e in self._managed_employees):
+            raise ValueError("Reassign this manager's team first")
+
         # update
         employee._employee_status = new_status
+        if new_status == EmployeeStatus.TERMINATED:
+            employee._shift_rosters = [
+                r for r in employee._shift_rosters if r._date < date.today()
+            ]
 
         # audit
         entry = Audit(str(uuid.uuid4()), employee._employee_id, datetime.now(), ip, "CHANGE_STATUS", old_status.name, new_status.name)
