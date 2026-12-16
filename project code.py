@@ -2,9 +2,16 @@
 from __future__ import annotations
 
 from abc import ABC
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timedelta
 from enum import Enum
 
+# for mfa
+import uuid
+
+# for password hashing
+import hashlib 
+import hmac
+import secrets
 
 # ==============================================================================
 # Enumerations
@@ -132,6 +139,8 @@ class MFAToken(Token):
     def __init__(self, token_id: str, expiry_time: datetime, is_used: bool, method: str):
         super().__init__(token_id, expiry_time, is_used)
         self._method = method
+        self._attempts = 0
+        self._code = ""
 
     def get_method(self):
         pass
@@ -197,23 +206,86 @@ class User:
     def __init__(self, user_id: str, email: str, password: str):
         self._user_id = user_id
         self._email = email
-        self._password = password
         self._access_role: AccessRole | None = None  # assigned to 1
         self._tokens: list[Token] = []               # request 0..*
         self._audit_logs: list[Audit] = []           # performed by 0..*
+        self._salt = secrets.token_bytes(16)
+        self._password_hash = hashlib.pbkdf2_hmac(
+            "sha256", password.encode(), self._salt, 600_000
+        )
+        self._is_logged_in = False
 
-    def login(self):
-        pass
+    def login(self, password: str):
+        computed_hash = hashlib.pbkdf2_hmac(
+            "sha256", password.encode(), self._salt, 600_000
+        )
+
+        if not hmac.compare_digest(computed_hash, self._password_hash):
+            raise ValueError("Invalid email or password")
+
+        token = MFAToken(
+            str(uuid.uuid4()),                       # token_id
+            datetime.now() + timedelta(minutes=5),   # expiry_time
+            False,                                   # is_used
+            "email",                                 # method
+        )  
+        token._code = f"{secrets.randbelow(1_000_000):06d}"
+        token._user = self
+        self._tokens.append(token)
+
+        print(f"Code sent to {self._email}: {token._code}")
 
     def logout(self):
-        pass
+        if self._is_logged_in == 0:
+            raise ValueError("User is not logged in")
+        self._is_logged_in = 0
 
-    def reset_password(self):
-        pass
+    def reset_password(self, token_id: str, new_password: str):
+        token = next(
+            (
+                t
+                for t in self._tokens
+                if isinstance(t, PasswordResetToken) and t._token_id == token_id
+            ),
+            None,
+        )
 
-    def verify_mfa(self):
-        pass
+        if (
+            token is None
+            or token._is_used
+            or token._expiry_time <= datetime.now()
+        ):
+            raise ValueError("Reset link is no longer valid")
 
+        if len(new_password) < 8:
+            raise ValueError("Password is too short")
+
+        self._salt = secrets.token_bytes(16)
+        self._password_hash = hashlib.pbkdf2_hmac(
+            "sha256", new_password.encode(), self._salt, 600_000
+        )
+
+        token._is_used = True
+
+    def verify_mfa(self, code:str):
+        mfa_tokens = [t for t in self._tokens if isinstance(t, MFAToken)]
+        token = mfa_tokens[-1] if mfa_tokens else None
+
+        if (
+            token is None
+            or token._is_used
+            or token._expiry_time <= datetime.now()
+        ):
+            raise ValueError("Code is no longer valid")
+
+        if code != token._code:
+            token._attempts += 1
+            if token._attempts >= 3:
+                token._is_used = True   
+            raise ValueError("Incorrect code")
+
+        token._is_used = True
+        self._is_logged_in = True
 
 class AuthorisedHRPersonnel(User):
     def __init__(self, user_id: str, email: str):
