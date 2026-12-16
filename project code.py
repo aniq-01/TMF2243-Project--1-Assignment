@@ -132,7 +132,12 @@ class Token(ABC):
 
 class PasswordResetToken(Token):
     def send_reset_email(self):
-        pass
+        if self._user is None:
+            raise ValueError("Token has no user")
+        if self._is_used or self._expiry_time <= datetime.now():
+            raise ValueError("Token is no longer valid")
+
+        print(f"Reset code sent to {self._user._email}: {self._token_id}")
 
 
 class MFAToken(Token):
@@ -239,6 +244,17 @@ class User:
         if self._is_logged_in == 0:
             raise ValueError("User is not logged in")
         self._is_logged_in = 0
+
+    def forgot_password(self):
+        token = PasswordResetToken(
+            token_id=secrets.token_urlsafe(32),
+            expiry_time=datetime.now() + timedelta(minutes=15),
+            is_used=False,
+        )
+        token._user = self
+        self._tokens.append(token)
+        token.send_reset_email()
+
 
     def reset_password(self, token_id: str, new_password: str):
         token = next(
