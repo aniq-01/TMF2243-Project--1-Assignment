@@ -1057,17 +1057,47 @@ class Attendance:
         self._shift_roster: ShiftRoster | None = None     # recorded against 0..1
         # <<create>> DisciplinaryIncident when clock-out is missing
 
-    def clock_in(self):
-        pass
+    def clock_in(self, now: datetime):
+        if self._clock_in is not None:
+            raise ValueError("Already clocked in")
+        self._clock_in = now
+        self._date = now.date()
+        self._working_status = AttendanceStatus.ON_TIME
+        self.flag_late()
+        print(f"You clocked in at {now:%H:%M}: {self._working_status.value}")
 
-    def clock_out(self):
-        pass
+    def clock_out(self, now: datetime):
+        if self._clock_in is None or self._clock_out is not None:
+            raise ValueError("Cannot clock out")
+        if now < self._clock_in:
+            raise ValueError("Clock out is before clock in")
+        self._clock_out = now
+        self.calculate_overtime()
+        print(f"You clocked out at {now:%H:%M}: {self._working_status.value}, OT: {self._overtime} h")
+
+    def check_missing(self, incident_id: str):        #tambah + check_missing() utk attendance
+        if self._clock_in is not None and self._clock_out is not None:
+            return None
+        incident = DisciplinaryIncident(incident_id, "Missed clock in/out", self._date, "No record of clock in or out")
+        incident._employee = self._employee
+        incident.log_incident()
+        return incident
 
     def flag_late(self):
-        pass
+        if self._shift_roster is None:
+            raise ValueError("No shift assigned")
+        start = datetime.combine(self._date, self._shift_roster._shift._time_start)
+        if self._clock_in > start:
+            self._working_status = AttendanceStatus.LATE
 
     def calculate_overtime(self):
-        pass
+        end = datetime.combine(self._date, self._shift_roster._shift._time_end)
+        hours = (self._clock_out - end).total_seconds() / 3600
+        self._overtime = round(max(hours, 0), 2)
+        # keep it LATE even with OT, hours still saved
+        if self._overtime > 0 and self._working_status != AttendanceStatus.LATE:
+            self._working_status = AttendanceStatus.OVERTIME
+        return self._overtime
 
 
 class LeaveBalance:
@@ -1078,17 +1108,23 @@ class LeaveBalance:
         self._year = year
         self._employee: Employee | None = None            # owned by 1
 
-    def check_balance(self):
-        pass
+    def check_balance(self, days: int):
+        return 0 < days <= self.get_remaining()
 
-    def deduct_days(self):
-        pass
-
+    def deduct_days(self, days: int):
+        if not self.check_balance(days):
+            raise ValueError("Invalid days or not enough leave")
+        self._used_days += days
+        print(f"Deducted {days} day(s), {self.get_remaining()} left")
+    
     def get_remaining(self):
-        pass
-
-    def reset_annual_days(self):
-        pass
+        return self._accrued_days - self._used_days
+    
+    def reset_annual_days(self, accrued_days: int, year: int):
+        self._accrued_days = accrued_days
+        self._used_days = 0
+        self._year = year
+        print(f"New leave balance for {year}")
 
 
 class LeaveRequest:
@@ -1113,19 +1149,59 @@ class LeaveRequest:
         self._shift_rosters: list[ShiftRoster] = []       # <<use>> marks unavailable
 
     def submit(self):
-        pass
+        if self.get_day_count() <= 0:
+            raise ValueError("End date must be after start date")
+        self._status = LeaveStatus.PENDING
+        self._submitted_date = date.today()
+        self._employee._leave_requests.append(self)
+        print(f"Leave {self._request_id} submitted")
 
-    def approve(self):
-        pass
-
-    def reject(self):
-        pass
-
-    def modify(self):
-        pass
-
+    def approve(self, manager: Manager):
+        if self._status != LeaveStatus.PENDING:
+            raise ValueError("Request is not pending")
+        self._status = LeaveStatus.APPROVED
+        self._reviewed_by = manager
+        for roster in self._shift_rosters:
+            if self._start_date <= roster._date <= self._end_date:
+                roster._is_unavailable = True
+        print(f"Leave {self._request_id} approved")
+    
+    def reject(self, manager: Manager):
+        if self._status != LeaveStatus.PENDING:
+            raise ValueError("Request is not pending")
+        self._status = LeaveStatus.REJECTED
+        self._reviewed_by = manager
+        print(f"Leave {self._request_id} rejected")
+    
+    def modify(self, start_date: date, end_date: date):
+        if self._status != LeaveStatus.PENDING or end_date < start_date:
+            raise ValueError("Cannot modify request")
+        self._start_date = start_date
+        self._end_date = end_date
+        print(f"Leave {self._request_id} modified")
+    
     def get_day_count(self):
-        pass
+        return (self._end_date - self._start_date).days + 1
+
+    
+class AnnualLeave(LeaveRequest):                 #tambah 1 kotak bawah Leave_Request utk inheritance
+    def approve(self, manager: Manager):
+        if self._status != LeaveStatus.PENDING:
+            raise ValueError("Request is not pending")
+        self._leave_balance.deduct_days(self.get_day_count())
+        super().approve(manager)
+
+
+class SickLeave(LeaveRequest):                  #tambah 1 kotak bawah Leave_Request utk inheritance
+    def submit(self):
+        super().submit()
+        print("Don't forget your MC")
+
+
+class UnpaidLeave(LeaveRequest):                 #tambah 1 kotak bawah Leave_Request utk inheritance
+    def approve(self, manager: Manager):
+        super().approve(manager)
+        print("These days are unpaid")
 
 
 # ==============================================================================
