@@ -452,36 +452,56 @@ class AuthorisedHRPersonnel(User):
         # access check
         if not self._is_logged_in or self._access_role is None:
             raise PermissionError("Not authorised")
-        
-        if not any(p._module == "Role" and p._can_write for p in self._access_role._permissions):
+        if not any(p._module == "Role" and p._can_write
+                   for p in self._access_role._permissions):
             raise PermissionError("Write access denied")
 
         # validation
         if employee not in self._managed_employees:
             raise ValueError("Employee is not managed by this user")
-        
         if employee._employee_status == EmployeeStatus.TERMINATED:
             raise ValueError("Cannot change a terminated employee's role")
 
-        role_classes = {"Manager": Manager, "Mechanic": Mechanic, "Attendant": Attendant, "Cook": Cook}
-        if new_role_type not in role_classes:
+        roles = {"Manager": (Manager, "management_level"),
+                 "Mechanic": (Mechanic, "toolset"),
+                 "Attendant": (Attendant, "work_station"),
+                 "Cook": (Cook, "food_safety_certification_number")}
+        if new_role_type not in roles:
             raise ValueError("Invalid role type")
-        
-        if type(employee) is role_classes[new_role_type]:
+        role_class, role_field = roles[new_role_type]
+        if type(employee) is role_class:
             raise ValueError("Employee already has this role")
-        
-        if isinstance(employee, Manager) and any(e._supervisor is employee for e in self._managed_employees):
+        if (not role_details or set(role_details) != {role_field}
+                or role_details[role_field] in (None, "")):
+            raise ValueError(f"{new_role_type} requires only {role_field}")
+        if isinstance(employee, Manager) and any(
+                e._supervisor is employee
+                and e._employee_status != EmployeeStatus.TERMINATED
+                for e in self._managed_employees):
             raise ValueError("Reassign this manager's team first")
 
         # create the replacement
-        replacement = role_classes[new_role_type](employee._employee_id, employee._first_name, employee._last_name, employee._salary, employee._shift_type, employee._employee_status, **role_details,)
+        replacement = role_class(
+            employee._employee_id, employee._first_name, employee._last_name,
+            employee._salary, employee._shift_type, employee._employee_status,
+            **role_details)
 
         # carry over relationships
-        for name in ("_user", "_managed_by", "_contact_information", "_documents",
-                     "_supervisor", "_shift_rosters", "_attendance_records",
-                     "_leave_balances", "_leave_requests",
-                     "_performance_reviews", "_disciplinary_incidents"):
+        records = ("_shift_rosters", "_attendance_records", "_leave_balances",
+                   "_leave_requests", "_performance_reviews",
+                   "_disciplinary_incidents")
+        for name in ("_user", "_managed_by", "_contact_information",
+                     "_documents", "_supervisor", "_department") + records:
             setattr(replacement, name, getattr(employee, name))
+
+        # point existing records and the supervisor at the new object
+        for name in records:
+            for record in getattr(replacement, name):
+                record._employee = replacement
+        boss = replacement._supervisor
+        if boss is not None and employee in boss._supervised_employees:
+            i = boss._supervised_employees.index(employee)
+            boss._supervised_employees[i] = replacement
 
         department = employee._department
         if department is not None:
@@ -492,7 +512,8 @@ class AuthorisedHRPersonnel(User):
         self._managed_employees[index] = replacement
 
         # audit
-        entry = Audit(str(uuid.uuid4()), replacement._employee_id, datetime.now(), ip, "CHANGE_ROLE", type(employee).__name__, new_role_type)
+        entry = Audit(str(uuid.uuid4()), replacement._employee_id, datetime.now(),
+                      ip, "CHANGE_ROLE", type(employee).__name__, new_role_type)
         entry._performed_by = self
         entry.log_change()
         return replacement
@@ -857,10 +878,10 @@ class Department:
         self._employees: list[Employee] = []                   # groups 0..*
         self._managed_by: AuthorisedHRPersonnel | None = None  # managed by 1
 
-    def add_employee(self):
+    def add_employee(self, employee):
         pass
 
-    def remove_employee(self):
+    def remove_employee(self, employee):
         pass
 
 
