@@ -310,37 +310,401 @@ class AuthorisedHRPersonnel(User):
         self._managed_departments: list[Department] = []    # manages 0..*
         self._review_cycles: list[ReviewCycle] = []         # configures 0..*
         self._reports: list[Report] = []                    # generates 0..*
+ 
+    def create_employee_profile(self, role_type: str, details: dict, contact, address, department, ip: str):
+        # access check
+        if not self._is_logged_in or self._access_role is None:
+            raise PermissionError("Not authorised")
+        
+        if not any(p._module == "Employee" and p._can_write
+                   for p in self._access_role._permissions):
+            raise PermissionError("Write access denied")
 
-    def create_employee_profile(self):
-        pass
+        # validation
+        required = ("employee_id", "first_name", "last_name", "salary", "shift_type")
+        if not details or any(details.get(f) in (None, "") for f in required):
+            raise ValueError("Missing required employee details")
+        
+        if not isinstance(details["shift_type"], ShiftType):
+            raise ValueError("Invalid shift type")
 
-    def update_employee_profile(self):
-        pass
+        salary = details.get("salary")
+        if salary is not None:
+            if not self._access_role._can_write_salary:
+                raise PermissionError("Salary write access denied")
+            if salary < 0:
+                raise ValueError("Salary cannot be negative")
 
-    def manage_employee_status(self):
-        pass
+        role_classes = {"Manager": Manager, "Mechanic": Mechanic,
+                        "Attendant": Attendant, "Cook": Cook}
+        
+        if role_type not in role_classes:
+            raise ValueError("Invalid role type")
 
-    def manage_role(self):
-        pass
+        # create
+        employee = role_classes[role_type](
+            **details, employee_status=EmployeeStatus.ACTIVE
+        )
+        employee._managed_by = self
+        contact._address = address
+        employee._contact_information = contact
+        department.add_employee(employee)
+        self._managed_employees.append(employee)
 
-    def manage_hierarchy(self):
-        pass
+        # audit
+        entry = Audit(str(uuid.uuid4()), employee._employee_id, datetime.now(),
+                      ip, "CREATE_EMPLOYEE", "", f"role={role_type}")
+        entry._performed_by = self
+        entry.log_change()
+        return employee
 
-    def manage_documentation(self):
-        pass
+    def update_employee_profile(self, employee, changes: dict, ip: str):
+        # access check
+        if not self._is_logged_in or self._access_role is None:
+            raise PermissionError("Not authorised")
+        
+        if not any(p._module == "Employee" and p._can_write for p in self._access_role._permissions):
+            raise PermissionError("Write access denied")
 
-    def designate_supervisor(self):
-        pass
+        # validation (all checks run before anything changes)
+        if employee not in self._managed_employees:
+            raise ValueError("Employee is not managed by this user")
+        
+        if not changes:
+            raise ValueError("No changes given")
 
-    def configure_review_cycle(self):
-        pass
+        editable = ("first_name", "last_name", "salary", "shift_type")
+        for field, value in changes.items():
+            if field not in editable:
+                raise ValueError(f"{field} cannot be updated here")
+            if value is None or value == "":
+                raise ValueError(f"{field} cannot be empty")
 
-    def generate_report(self):
-        pass
+        if "salary" in changes:
+            if not self._access_role._can_write_salary:
+                raise PermissionError("Salary write access denied")
+            if changes["salary"] < 0:
+                raise ValueError("Salary cannot be negative")
+            
+        if "shift_type" in changes and not isinstance(changes["shift_type"], ShiftType):
+            raise ValueError("Invalid shift type")
 
-    def export_report(self):
-        pass
+        # update and audit each changed field
+        for field, new_value in changes.items():
+            old_value = getattr(employee, f"_{field}")
+            if old_value == new_value:
+                continue
+            setattr(employee, f"_{field}", new_value)
 
+            entry = Audit(str(uuid.uuid4()), employee._employee_id, datetime.now(), ip, f"UPDATE_EMPLOYEE:{field}", str(old_value), str(new_value))
+            entry._performed_by = self
+            entry.log_change()
+
+        return employee
+
+    def manage_employee_status(self, employee, new_status, ip: str):
+        # access check
+        if not self._is_logged_in or self._access_role is None:
+            raise PermissionError("Not authorised")
+        
+        if not any(p._module == "Employee" and p._can_write for p in self._access_role._permissions):
+            raise PermissionError("Write access denied")
+
+        # validation
+        if employee not in self._managed_employees:
+            raise ValueError("Employee is not managed by this user")
+        
+        if not isinstance(new_status, EmployeeStatus):
+            raise ValueError("Invalid employee status")
+
+        old_status = employee._employee_status
+        if old_status == new_status:
+            return employee
+        
+        if old_status == EmployeeStatus.TERMINATED:
+            raise ValueError("A terminated employee's status cannot change")
+
+        # update
+        employee._employee_status = new_status
+
+        # audit
+        entry = Audit(str(uuid.uuid4()), employee._employee_id, datetime.now(), ip, "CHANGE_STATUS", old_status.name, new_status.name)
+        entry._performed_by = self
+        entry.log_change()
+        return employee
+
+    def manage_role(self, employee, new_role_type: str, role_details: dict, ip: str):
+        # access check
+        if not self._is_logged_in or self._access_role is None:
+            raise PermissionError("Not authorised")
+        
+        if not any(p._module == "Role" and p._can_write for p in self._access_role._permissions):
+            raise PermissionError("Write access denied")
+
+        # validation
+        if employee not in self._managed_employees:
+            raise ValueError("Employee is not managed by this user")
+        
+        if employee._employee_status == EmployeeStatus.TERMINATED:
+            raise ValueError("Cannot change a terminated employee's role")
+
+        role_classes = {"Manager": Manager, "Mechanic": Mechanic, "Attendant": Attendant, "Cook": Cook}
+        if new_role_type not in role_classes:
+            raise ValueError("Invalid role type")
+        
+        if type(employee) is role_classes[new_role_type]:
+            raise ValueError("Employee already has this role")
+        
+        if isinstance(employee, Manager) and any(e._supervisor is employee for e in self._managed_employees):
+            raise ValueError("Reassign this manager's team first")
+
+        # create the replacement
+        replacement = role_classes[new_role_type](employee._employee_id, employee._first_name, employee._last_name, employee._salary, employee._shift_type, employee._employee_status, **role_details,)
+
+        # carry over relationships
+        for name in ("_user", "_managed_by", "_contact_information", "_documents",
+                     "_supervisor", "_shift_rosters", "_attendance_records",
+                     "_leave_balances", "_leave_requests",
+                     "_performance_reviews", "_disciplinary_incidents"):
+            setattr(replacement, name, getattr(employee, name))
+
+        department = employee._department
+        if department is not None:
+            department.remove_employee(employee)
+            department.add_employee(replacement)
+
+        index = self._managed_employees.index(employee)
+        self._managed_employees[index] = replacement
+
+        # audit
+        entry = Audit(str(uuid.uuid4()), replacement._employee_id, datetime.now(), ip, "CHANGE_ROLE", type(employee).__name__, new_role_type)
+        entry._performed_by = self
+        entry.log_change()
+        return replacement
+
+    def manage_hierarchy(self, employee, new_department, ip: str):
+        # access check
+        if not self._is_logged_in or self._access_role is None:
+            raise PermissionError("Not authorised")
+        if not any(p._module == "Department" and p._can_write
+                   for p in self._access_role._permissions):
+            raise PermissionError("Write access denied")
+
+        # validation
+        if employee not in self._managed_employees:
+            raise ValueError("Employee is not managed by this user")
+        if new_department not in self._managed_departments:
+            raise ValueError("Department is not managed by this user")
+        if employee._employee_status == EmployeeStatus.TERMINATED:
+            raise ValueError("Cannot move a terminated employee")
+
+        old_department = employee._department
+        if old_department is new_department:
+            raise ValueError("Employee is already in this department")
+
+        # move
+        if old_department is not None:
+            old_department.remove_employee(employee)
+        new_department.add_employee(employee)
+        employee._department = new_department
+
+        # audit
+        old_name = old_department._department_name if old_department else ""
+        entry = Audit(str(uuid.uuid4()), employee._employee_id, datetime.now(),
+                      ip, "CHANGE_DEPARTMENT", old_name,
+                      new_department._department_name)
+        entry._performed_by = self
+        entry.log_change()
+        return employee
+
+    def manage_documentation(self, action: str, employee, document,ip: str, expiry_date=None):
+        # access check
+        if not self._is_logged_in or self._access_role is None:
+            raise PermissionError("Not authorised")
+        if not any(p._module == "Document" and p._can_write
+                   for p in self._access_role._permissions):
+            raise PermissionError("Write access denied")
+
+        # validation
+        if employee not in self._managed_employees:
+            raise ValueError("Employee is not managed by this user")
+        if document is None:
+            raise ValueError("Document is required")
+        if action not in ("upload", "set_expiry", "remove"):
+            raise ValueError("Invalid action")
+
+        exists = any(d._doc_id == document._doc_id for d in employee._documents)
+        if action == "upload" and exists:
+            raise ValueError("Document already uploaded")
+        if action != "upload" and not exists:
+            raise ValueError("Document not found")
+        if action == "set_expiry" and expiry_date is None:
+            raise ValueError("Expiry date is required")
+        if (action != "remove" and expiry_date is not None
+                and expiry_date < date.today()):
+            raise ValueError("Expiry date cannot be in the past")
+
+        # perform the action
+        if action == "remove":
+            employee._documents = [d for d in employee._documents
+                                   if d._doc_id != document._doc_id]
+        else:
+            if action == "upload":
+                document.upload()
+                employee._documents.append(document)
+            if expiry_date is not None:
+                document.set_expiry(expiry_date)
+
+        # audit
+        entry = Audit(str(uuid.uuid4()), document._doc_id, datetime.now(),
+                      ip, f"DOCUMENT_{action.upper()}", "", document._file_name)
+        entry._performed_by = self
+        entry.log_change()
+        return document
+
+    def designate_supervisor(self, employee, manager, ip: str):
+        # access check
+        if not self._is_logged_in or self._access_role is None:
+            raise PermissionError("Not authorised")
+        if not any(p._module == "Role" and p._can_write
+                   for p in self._access_role._permissions):
+            raise PermissionError("Write access denied")
+
+        # validation
+        if employee not in self._managed_employees:
+            raise ValueError("Employee is not managed by this user")
+        if not isinstance(manager, Manager):
+            raise ValueError("Supervisor must be a Manager")
+        if manager is employee:
+            raise ValueError("An employee cannot supervise themselves")
+        if employee._employee_status == EmployeeStatus.TERMINATED:
+            raise ValueError("Cannot assign a supervisor to a terminated employee")
+        if manager._employee_status != EmployeeStatus.ACTIVE:
+            raise ValueError("Supervisor must be active")
+        if employee._supervisor is manager:
+            return employee
+
+        # prevent circular reporting lines
+        current = manager._supervisor
+        while current is not None:
+            if current is employee:
+                raise ValueError("This would create a circular reporting line")
+            current = current._supervisor
+
+        # update
+        old_supervisor = employee._supervisor
+        employee._supervisor = manager
+
+        # audit
+        old_id = old_supervisor._employee_id if old_supervisor else ""
+        entry = Audit(str(uuid.uuid4()), employee._employee_id, datetime.now(),
+                      ip, "SET_SUPERVISOR", old_id, manager._employee_id)
+        entry._performed_by = self
+        entry.log_change()
+        return employee
+
+    def configure_review_cycle(self, cycle_type, start_date, end_date, ip: str):
+        # access check
+        if not self._is_logged_in or self._access_role is None:
+            raise PermissionError("Not authorised")
+        if not any(p._module == "Performance" and p._can_write
+                   for p in self._access_role._permissions):
+            raise PermissionError("Write access denied")
+
+        # validation
+        if not isinstance(cycle_type, CycleType):
+            raise ValueError("Invalid cycle type")
+        if start_date is None or end_date is None:
+            raise ValueError("Start and end dates are required")
+        if end_date <= start_date:
+            raise ValueError("End date must be after start date")
+        if any(c._cycle_type == cycle_type
+               and start_date <= c._end_date
+               and end_date >= c._start_date
+               for c in self._review_cycles):
+            raise ValueError("This overlaps an existing review cycle")
+
+        # create
+        cycle = ReviewCycle(str(uuid.uuid4()), cycle_type, start_date, end_date)
+        cycle.configure_cycle()
+        self._review_cycles.append(cycle)
+
+        # audit
+        entry = Audit(str(uuid.uuid4()), cycle._cycle_id, datetime.now(),
+                      ip, "CONFIGURE_REVIEW_CYCLE", "",
+                      f"{cycle_type.name}: {start_date} to {end_date}")
+        entry._performed_by = self
+        entry.log_change()
+        return cycle
+
+    def generate_report(self, report_type, period_start, period_end, ip: str):
+        # access check
+        if not self._is_logged_in or self._access_role is None:
+            raise PermissionError("Not authorised")
+        if not any(p._module == "Reporting" and p._can_read
+                   for p in self._access_role._permissions):
+            raise PermissionError("Read access denied")
+
+        # validation
+        if not isinstance(report_type, ReportType):
+            raise ValueError("Invalid report type")
+        if period_start is None or period_end is None:
+            raise ValueError("Period start and end are required")
+        if period_end < period_start:
+            raise ValueError("Period end cannot be before period start")
+        if (report_type == ReportType.ACCOUNTING
+                and not self._access_role._can_read_salary):
+            raise PermissionError("Salary read access denied")
+
+        # create
+        report_classes = {ReportType.ACCOUNTING: AccountingReport,
+                          ReportType.STAFFING: StaffingReport}
+        report = report_classes[report_type](
+            str(uuid.uuid4()), period_start, period_end
+        )
+        report.generate()
+        report.save()
+        self._reports.append(report)
+
+        # audit
+        entry = Audit(str(uuid.uuid4()), report._report_id, datetime.now(),
+                      ip, "GENERATE_REPORT", "",
+                      f"{report_type.name}: {period_start} to {period_end}")
+        entry._performed_by = self
+        entry.log_change()
+        return report
+
+    def export_report(self, report, file_format: str, ip: str):
+        # access check
+        if not self._is_logged_in or self._access_role is None:
+            raise PermissionError("Not authorised")
+        if not any(p._module == "Reporting" and p._can_read
+                   for p in self._access_role._permissions):
+            raise PermissionError("Read access denied")
+
+        # validation
+        if report not in self._reports:
+            raise ValueError("Report not found")
+        if (isinstance(report, AccountingReport)
+                and not self._access_role._can_read_salary):
+            raise PermissionError("Salary read access denied")
+
+        file_format = file_format.upper()
+        if file_format not in ("PDF", "CSV"):
+            raise ValueError("Unsupported export format")
+
+        # export
+        if file_format == "PDF":
+            exported_file = report.export_PDF()
+        else:
+            exported_file = report.export_CSV()
+
+        # audit
+        entry = Audit(str(uuid.uuid4()), report._report_id, datetime.now(),
+                      ip, "EXPORT_REPORT", "", file_format)
+        entry._performed_by = self
+        entry.log_change()
+        return exported_file
 
 class SuperAdministrator(AuthorisedHRPersonnel):
     def __init__(self, user_id: str, email: str):
@@ -348,7 +712,7 @@ class SuperAdministrator(AuthorisedHRPersonnel):
         self._assigned_roles: list[AccessRole] = []  # assigns 0..*
 
     def manage_access_role(self):
-        pass
+        pass        
 
     def modify_permission(self):
         pass
