@@ -388,8 +388,9 @@ class AuthorisedHRPersonnel(User):
         if "salary" in changes:
             if not self._access_role._can_write_salary:
                 raise PermissionError("Salary write access denied")
-            if changes["salary"] < 0:
-                raise ValueError("Salary cannot be negative")
+            salary = changes["salary"]
+            if not isinstance(salary, (int, float)) or salary < 0:
+                raise ValueError("Salary must be a number of 0 or more")
             
         if "shift_type" in changes and not isinstance(changes["shift_type"], ShiftType):
             raise ValueError("Invalid shift type")
@@ -788,7 +789,7 @@ class Document:
 
     def add_employee(self, employee):
         pass
-    
+
     def upload(self):
         pass
 
