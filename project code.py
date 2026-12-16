@@ -84,9 +84,34 @@ class AccessRole:
         self._permissions: list[Permission] = []   # grants 1..*
         self._users: list[User] = []                # assigned to 0..*
 
-    def manage_permission(self):
-        pass
+    def manage_permission(self, action: str, permission: Permission | None):
+        if permission is None:
+            raise ValueError("Permission is required")
 
+        existing_index = next(
+            (i for i, p in enumerate(self._permissions) if p._permission_id == permission._permission_id),
+            None,
+        )
+
+        if action == "add":
+            if existing_index is not None:
+                raise ValueError("Permission already granted")
+            self._permissions.append(permission)
+        
+        elif action == "update":
+            if existing_index is None:
+                raise ValueError("Permission not found")
+            self._permissions[existing_index] = permission
+        
+        elif action == "remove":
+            if existing_index is None:
+                raise ValueError("Permission not found")
+            if len(self._permissions) == 1:
+                raise ValueError("A role must keep at least one permission")
+            self._permissions.pop(existing_index)
+        
+        else:
+            raise ValueError("Invalid action")
 
 class Token(ABC):
     """Abstract base class for tokens."""
