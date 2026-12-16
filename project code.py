@@ -304,8 +304,8 @@ class User:
         self._is_logged_in = True
 
 class AuthorisedHRPersonnel(User):
-    def __init__(self, user_id: str, email: str):
-        super().__init__(user_id, email)
+    def __init__(self, user_id: str, email: str, password: str):
+        super().__init__(user_id, email, password)
         self._managed_employees: list[Employee] = []        # manages 0..*
         self._managed_departments: list[Department] = []    # manages 0..*
         self._review_cycles: list[ReviewCycle] = []         # configures 0..*
@@ -315,40 +315,45 @@ class AuthorisedHRPersonnel(User):
         # access check
         if not self._is_logged_in or self._access_role is None:
             raise PermissionError("Not authorised")
-        
         if not any(p._module == "Employee" and p._can_write
                    for p in self._access_role._permissions):
             raise PermissionError("Write access denied")
+        if not self._access_role._can_write_salary:
+            raise PermissionError("Salary write access denied")
 
-        # validation
-        required = ("employee_id", "first_name", "last_name", "salary", "shift_type")
+        # validation (all checks run before anything changes)
+        roles = {"Manager": (Manager, "management_level"),
+                 "Mechanic": (Mechanic, "toolset"),
+                 "Attendant": (Attendant, "work_station"),
+                 "Cook": (Cook, "food_safety_certification_number")}
+        if role_type not in roles:
+            raise ValueError("Invalid role type")
+        role_class, role_field = roles[role_type]
+
+        required = ("first_name", "last_name", "salary", "shift_type", role_field)
         if not details or any(details.get(f) in (None, "") for f in required):
             raise ValueError("Missing required employee details")
-        
+        if set(details) - set(required):
+            raise ValueError("Unexpected employee details")
         if not isinstance(details["shift_type"], ShiftType):
             raise ValueError("Invalid shift type")
-
-        salary = details.get("salary")
-        if salary is not None:
-            if not self._access_role._can_write_salary:
-                raise PermissionError("Salary write access denied")
-            if salary < 0:
-                raise ValueError("Salary cannot be negative")
-
-        role_classes = {"Manager": Manager, "Mechanic": Mechanic,
-                        "Attendant": Attendant, "Cook": Cook}
-        
-        if role_type not in role_classes:
-            raise ValueError("Invalid role type")
+        salary = details["salary"]
+        if not isinstance(salary, (int, float)) or salary < 0:
+            raise ValueError("Salary must be a number of 0 or more")
+        if contact is None or address is None or department is None:
+            raise ValueError("Contact, address and department are required")
 
         # create
-        employee = role_classes[role_type](
-            **details, employee_status=EmployeeStatus.ACTIVE
+        employee = role_class(
+            employee_id=f"EMP-{next(self._employee_numbers)}",
+            employee_status=EmployeeStatus.ACTIVE,
+            **details,
         )
         employee._managed_by = self
         contact._address = address
         employee._contact_information = contact
-        department.add_employee(employee)
+        department.add_employee(employee)   # needs add_employee(self, employee)
+        employee._department = department
         self._managed_employees.append(employee)
 
         # audit
@@ -781,6 +786,9 @@ class Document:
         self._expiry_date = expiry_date
         self._alert: DocumentAlert | None = None    # triggers 0..1 (composition)
 
+    def add_employee(self, employee):
+        pass
+    
     def upload(self):
         pass
 
