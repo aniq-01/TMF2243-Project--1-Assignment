@@ -143,7 +143,7 @@ class MFAToken(Token):
         self._code = ""
 
     def get_method(self):
-        pass
+        return self._method
 
 
 class Audit:
