@@ -22,6 +22,10 @@ import secrets
 import csv
 from io import StringIO
 
+#for pdf export
+from io import BytesIO
+import textwrap
+import zlib
 
 # ==============================================================================
 # Enumerations
