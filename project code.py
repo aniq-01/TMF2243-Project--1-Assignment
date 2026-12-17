@@ -1163,12 +1163,17 @@ class Department:
         self._employees: list[Employee] = []                   # groups 0..*
         self._managed_by: AuthorisedHRPersonnel | None = None  # managed by 1
 
-    def add_employee(self, employee):
-        pass
-
-    def remove_employee(self, employee):
-        pass
-
+    def add_employee(self, employee: Employee) -> list[Employee]:
+        if employee is None:
+            raise ValueError("Employee is required")
+        if employee not in self._employees:
+            self._employees.append(employee)
+        return list(self._employees)
+    
+    def remove_employee(self, employee: Employee) -> list[Employee]:
+        if employee in self._employees:
+            self._employees.remove(employee)
+        return list(self._employees)
 
 class Manager(Employee):
     def __init__(
@@ -1191,20 +1196,68 @@ class Manager(Employee):
         self._logged_incidents: list[DisciplinaryIncident] = []     # logs 0..*
         self._report_schedules: list[ReportSchedule] = []           # configures 0..*
 
-    def manage_leave(self):
-        pass
+    def manage_leave(self, leave_request: LeaveRequest, action: str, **kwargs):
+        if leave_request is None:
+            raise ValueError("Leave request is required")
+        normalized = action.strip().lower()
+        if normalized == "approve":
+            result = leave_request.approve(**kwargs) if hasattr(leave_request, "approve") else leave_request
+        elif normalized == "reject":
+            result = leave_request.reject(**kwargs) if hasattr(leave_request, "reject") else leave_request
+        elif normalized == "modify":
+            result = leave_request.modify(**kwargs) if hasattr(leave_request, "modify") else leave_request
+        else:
+            raise ValueError("Action must be 'approve', 'reject', or 'modify'")
 
-    def manage_shift(self):
-        pass
+        if leave_request not in self._reviewed_leave_requests:
+            self._reviewed_leave_requests.append(leave_request)
+        return result
 
-    def log_performance(self):
-        pass
+    def manage_shift(self, roster: ShiftRoster, action: str = "manage", **kwargs):
+        if roster is None:
+            raise ValueError("Shift roster is required")
+        normalized = action.strip().lower()
+        if normalized == "validate" and hasattr(roster, "validate_shift"):
+            result = roster.validate_shift(**kwargs)
+        elif normalized == "check_coverage" and hasattr(roster, "check_coverage"):
+            result = roster.check_coverage(**kwargs)
+        elif hasattr(roster, "manage_shift"):
+            result = roster.manage_shift(**kwargs)
+        else:
+            result = roster
 
-    def log_disciplinary_incident(self):
-        pass
+        if roster not in self._assigned_rosters:
+            self._assigned_rosters.append(roster)
+        return result
 
-    def schedule_report(self):
-        pass
+    def log_performance(self, review: PerformanceReview, scores: dict[str, int] | None = None, comment: str | None = None):
+        if review is None:
+            raise ValueError("Performance review is required")
+        if scores and hasattr(review, "add_score"):
+            for criteria, score in scores.items():
+                review.add_score(criteria, score)
+        if comment is not None and hasattr(review, "_comment"):
+            review._comment = comment
+        if hasattr(review, "calculate_overall"):
+            review.calculate_overall()
+        if review not in self._scored_reviews:
+            self._scored_reviews.append(review)
+        return review
+
+    def log_disciplinary_incident(self, incident: DisciplinaryIncident, **kwargs):
+        if incident is None:
+            raise ValueError("Disciplinary incident is required")
+        if hasattr(incident, "log_incident"):
+            incident.log_incident(**kwargs)
+        if incident not in self._logged_incidents:
+            self._logged_incidents.append(incident)
+        return incident
+
+    def schedule_report(self, schedule: ReportSchedule) -> ReportSchedule:
+        if schedule is None:
+            raise ValueError("Report schedule is required")
+        schedule._configured_by = self
+        return schedule.configure()
 
 
 class Mechanic(Employee):
@@ -1251,8 +1304,15 @@ class Cook(Employee):
         super().__init__(employee_id, first_name, last_name, salary, shift_type, employee_status)
         self._food_safety_certification_number = food_safety_certification_number
 
-    def get_food_safety_status(self):
-        pass
+    def get_food_safety_status(self) -> dict[str, str | bool]:
+        cert_num = (self._food_safety_certification_number or "").strip()
+        is_certified = bool(cert_num)
+        return {
+            "employee_id": self._employee_id,
+            "certification_number": cert_num or None,
+            "is_certified": is_certified,
+            "status": "CERTIFIED" if is_certified else "MISSING_CERTIFICATION",
+        }
 
 
 # ==============================================================================
