@@ -5,6 +5,8 @@ from abc import ABC
 from datetime import date, datetime, time, timedelta
 from enum import Enum
 
+import itertools
+
 # for mfa
 import uuid
 
@@ -304,6 +306,7 @@ class User:
         self._is_logged_in = True
 
 class AuthorisedHRPersonnel(User):
+    _employee_numbers = itertools.count(10001)
     def __init__(self, user_id: str, email: str, password: str):
         super().__init__(user_id, email, password)
         self._managed_employees: list[Employee] = []        # manages 0..*
@@ -663,8 +666,6 @@ class AuthorisedHRPersonnel(User):
         return employee
 
     def configure_review_cycle(self, cycle_type, start_date, end_date, ip: str):
-        cycle._configured_by = self
-
         # access check
         if not self._is_logged_in or self._access_role is None:
             raise PermissionError("Not authorised")
@@ -687,6 +688,7 @@ class AuthorisedHRPersonnel(User):
 
         # create
         cycle = ReviewCycle(str(uuid.uuid4()), cycle_type, start_date, end_date)
+        cycle._configured_by = self
         cycle.configure_cycle()
         self._review_cycles.append(cycle)
 
@@ -774,20 +776,140 @@ class SuperAdministrator(AuthorisedHRPersonnel):
         super().__init__(user_id, email)
         self._assigned_roles: list[AccessRole] = []  # assigns 0..*
 
-    def manage_access_role(self):
-        pass        
+    # too much repetition, needs for new method just to shorten the code
+    def _check_access(self, module: str, need: str):
+        if not self._is_logged_in or self._access_role is None:
+            raise PermissionError("Not authorised")
 
-    def modify_permission(self):
-        pass
+        allowed = any(
+            p._module == module
+            and (p._can_write if need == "write" else p._can_read)
+            for p in self._access_role._permissions
+        )
+        if not allowed:
+            raise PermissionError(f"{need.capitalize()} access denied")
 
-    def restrict_manager_salary_access(self):
-        pass
+    def _record(self, target_id: str, action: str, old: str, new: str, ip: str):
+        entry = Audit(str(uuid.uuid4()), target_id, datetime.now(),
+                      ip, action, old, new)
+        entry._performed_by = self
+        entry.log_change()
 
-    def reset_user_password(self):
-        pass
+    def manage_access_role(self, action: str, role, ip: str, user=None):
+        self._check_access("Security", "write")
 
-    def view_audit_log(self):  # <<views>> Audit
-        pass
+        if role is None:
+            raise ValueError("Role is required")
+
+        if action == "create":
+            if any(r._role_id == role._role_id or r._role_name == role._role_name
+                   for r in self._assigned_roles):
+                raise ValueError("Role already exists")
+            if not role._permissions:
+                raise ValueError("A role needs at least one permission")
+            self._assigned_roles.append(role)
+            self._record(role._role_id, "CREATE_ROLE", "", role._role_name, ip)
+
+        elif action == "assign":
+            if user is None:
+                raise ValueError("User is required")
+            if user is self:
+                raise ValueError("Cannot change your own role")
+            if role not in self._assigned_roles:
+                raise ValueError("Role not found")
+            old = user._access_role
+            if old is role:
+                return role
+            if old is not None and user in old._users:
+                old._users.remove(user)
+            user._access_role = role
+            role._users.append(user)
+            self._record(user._user_id, "ASSIGN_ROLE",
+                         old._role_name if old else "", role._role_name, ip)
+
+        else:
+            raise ValueError("Invalid action")
+
+        return role 
+
+    def modify_permission(self, role, action: str, permission, ip: str):
+        self._check_access("Security", "write")
+
+        if role not in self._assigned_roles:
+            raise ValueError("Role not found")
+        if permission is None:
+            raise ValueError("Permission is required")
+
+        def describe(p):
+            return f"{p._module}: read={p._can_read}, write={p._can_write}"
+
+        existing = next((p for p in role._permissions
+                         if p._permission_id == permission._permission_id), None)
+        old = describe(existing) if existing else ""
+
+        # validates the action and makes the change
+        role.manage_permission(action, permission)
+
+        new = "" if action == "remove" else describe(permission)
+        self._record(role._role_id, f"PERMISSION_{action.upper()}", old, new, ip)
+        return role
+
+    def restrict_manager_salary_access(self, role, can_read: bool, can_write: bool, ip: str):
+        self._check_access("Security", "write")
+
+        if role not in self._assigned_roles:
+            raise ValueError("Role not found")
+        if role._role_name != "Manager":
+            raise ValueError("This only applies to the Manager role")
+        if not isinstance(can_read, bool) or not isinstance(can_write, bool):
+            raise ValueError("Salary access must be True or False")
+        if can_write and not can_read:
+            raise ValueError("Write access requires read access")
+
+        old = f"read={role._can_read_salary}, write={role._can_write_salary}"
+        new = f"read={can_read}, write={can_write}"
+        if old == new:
+            return role
+
+        role._can_read_salary = can_read
+        role._can_write_salary = can_write
+        self._record(role._role_id, "SALARY_ACCESS", old, new, ip)
+        return role
+
+    def reset_user_password(self, user, ip: str):
+        self._check_access("Security", "write")
+
+        if not isinstance(user, User):
+            raise ValueError("A valid user is required")
+
+        # creates a single-use token and emails it to the user
+        user.forgot_password()
+
+        self._record(user._user_id, "PASSWORD_RESET", "", "", ip)
+
+    def view_audit_log(self, user_id=None, record_id=None, start=None, end=None):  # <<views>> Audit
+        self._check_access("Audit", "read")
+
+        if start is not None and end is not None and end < start:
+            raise ValueError("End date cannot be before start date")
+
+        results = []
+        for entry in Audit._audit_storage.values():
+            data = entry.view_change()
+            logged_on = data["timestamp"].date()
+
+            if user_id is not None and data["performed_by.user_id"] != user_id:
+                continue
+            if record_id is not None and data["target_record_id"] != record_id:
+                continue
+            if start is not None and logged_on < start:
+                continue
+            if end is not None and logged_on > end:
+                continue
+            results.append(data)
+
+        results.sort(key=lambda d: d["timestamp"], reverse=True)   # newest first
+        return results
 
 
 # ==============================================================================
