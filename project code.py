@@ -1533,7 +1533,11 @@ class ReviewCycle:
         self._reviews: list[PerformanceReview] = []               # contains 0..*
         self._configured_by: AuthorisedHRPersonnel | None = None  # configured by 1
 
-    def configure_cycle(self, cycle_type: CycleType, start_date: date, end_date: date):
+    def configure_cycle(self, cycle_type=None, start_date=None, end_date=None):
+        # use the new values if given or else keep the current ones
+        cycle_type = cycle_type or self._cycle_type
+        start_date = start_date or self._start_date
+        end_date = end_date or self._end_date
         if end_date <= start_date:
             raise ValueError("End date must be after start date")
         self._cycle_type = cycle_type
