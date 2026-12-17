@@ -8,6 +8,7 @@ from enum import Enum
 import itertools
 import re
 
+import calendar
 from calendar import monthrange
 # for mfa
 import uuid
@@ -21,11 +22,6 @@ import secrets
 import csv
 from io import StringIO
 
-#for pdf export
-from io import BytesIO
-from reportlab.lib.pagesizes import A4
-from reportlab.pdfgen import canvas
-import textwrap
 
 # ==============================================================================
 # Enumerations
@@ -1859,24 +1855,124 @@ class Report(ABC):
                 lines.append(f"{title}: {value}")
         return "\n".join(lines)
 
-    def export_pdf(self):
+    def export_pdf(self) -> bytes:
         if not self._report_data:
             raise ValueError("Generate the report before exporting it")
-        buffer = BytesIO()
-        pdf = canvas.Canvas(buffer, pagesize=A4)
-        height = A4[1]
-        y = height - 55
-        pdf.setFont("Helvetica", 10)
+
+        def escape_pdf_text(text: str) -> str:
+            ascii_only = text.encode("latin-1", errors="replace").decode("latin-1")
+            return (
+                ascii_only.replace("\\", "\\\\")
+                .replace("(", "\\(")
+                .replace(")", "\\)")
+            )
+
+        # A4 dimensions in PDF points (1 pt = 1/72 inch)
+        page_width, page_height = 595.28, 841.89
+        margin_left = 45.0
+        margin_top = 55.0
+        margin_bottom = 55.0
+        line_height = 15.0
+        font_size = 10
+
+        wrapped_lines: list[str] = []
         for line in self._format_report_text().splitlines():
-            for part in textwrap.wrap(line, width=90, subsequent_indent="    "):
-                if y < 55:
-                    pdf.showPage()
-                    pdf.setFont("Helvetica", 10)   # a new page resets the font
-                    y = height - 55
-                pdf.drawString(45, y, part)
-                y -= 15
-        pdf.save()
-        return buffer.getvalue()
+            wrapped_lines.extend(
+                textwrap.wrap(line, width=90, subsequent_indent="    ") or [""]
+            )
+
+        # Split wrapped lines into pages
+        pages_lines: list[list[str]] = []
+        current_page: list[str] = []
+        y = page_height - margin_top
+        for line in wrapped_lines:
+            if y < margin_bottom:
+                pages_lines.append(current_page)
+                current_page = []
+                y = page_height - margin_top
+            current_page.append(line)
+            y -= line_height
+        if current_page or not pages_lines:
+            pages_lines.append(current_page)
+
+        # Build PDF objects:
+        # 1: Catalog, 2: Pages, 3: Helvetica Font, then pairs of (Page, ContentStream)
+        objects: list[bytes] = []
+        font_obj_num = 3
+        page_obj_nums: list[int] = []
+        content_obj_nums: list[int] = []
+
+        next_obj_num = 4
+        for _ in pages_lines:
+            page_obj_nums.append(next_obj_num)
+            content_obj_nums.append(next_obj_num + 1)
+            next_obj_num += 2
+
+        # Obj 1: Catalog
+        objects.append(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+
+        # Obj 2: Pages
+        kids_str = " ".join(f"{num} 0 R" for num in page_obj_nums)
+        objects.append(
+            f"2 0 obj\n<< /Type /Pages /Kids [{kids_str}] /Count {len(page_obj_nums)} >>\nendobj\n".encode("latin-1")
+        )
+
+        # Obj 3: Standard Type1 Font (Helvetica)
+        objects.append(
+            b"3 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n"
+        )
+
+        # Page + Stream objects
+        for lines_on_page, page_num, stream_num in zip(pages_lines, page_obj_nums, content_obj_nums):
+            stream_cmds = ["BT", f"/F1 {font_size} Tf"]
+            cur_y = page_height - margin_top
+            for line in lines_on_page:
+                escaped = escape_pdf_text(line)
+                stream_cmds.append(f"1 0 0 1 {margin_left:.2f} {cur_y:.2f} Tm ({escaped}) Tj")
+                cur_y -= line_height
+            stream_cmds.append("ET")
+            raw_stream = ("\n".join(stream_cmds) + "\n").encode("latin-1")
+            compressed = zlib.compress(raw_stream)
+
+            page_obj = (
+                f"{page_num} 0 obj\n"
+                f"<< /Type /Page /Parent 2 0 R "
+                f"/MediaBox [0 0 {page_width:.2f} {page_height:.2f}] "
+                f"/Resources << /Font << /F1 {font_obj_num} 0 R >> >> "
+                f"/Contents {stream_num} 0 R >>\n"
+                f"endobj\n"
+            ).encode("latin-1")
+
+            stream_obj = (
+                f"{stream_num} 0 obj\n"
+                f"<< /Length {len(compressed)} /Filter /FlateDecode >>\n"
+                f"stream\n".encode("latin-1")
+                + compressed
+                + b"\nendstream\nendobj\n"
+            )
+
+            objects.append(page_obj)
+            objects.append(stream_obj)
+
+        # Assemble PDF with xref table
+        out = BytesIO()
+        out.write(b"%PDF-1.4\n")
+        offsets = [0]
+        for obj in objects:
+            offsets.append(out.tell())
+            out.write(obj)
+
+        xref_pos = out.tell()
+        out.write(f"xref\n0 {len(objects) + 1}\n".encode("latin-1"))
+        out.write(b"0000000000 65535 f \n")
+        for off in offsets[1:]:
+            out.write(f"{off:010d} 00000 n \n".encode("latin-1"))
+
+        out.write(
+            f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\n"
+            f"startxref\n{xref_pos}\n%%EOF\n".encode("latin-1")
+        )
+        return out.getvalue()
 
     def export_csv(self):
         if not self._report_data:
@@ -1974,7 +2070,7 @@ class AccountingReport(Report):
             else self.get_salary_details()
         )
         self._total_gross_pay = round(sum(row["salary"] for row in details), 2)
-        return self._total_gross_pa
+        return self._total_gross_pay
 
     def calculate_role_cost(self)-> dict[str, float]:
         details = (
