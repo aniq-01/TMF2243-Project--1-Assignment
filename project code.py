@@ -553,7 +553,12 @@ class AuthorisedHRPersonnel(User):
         entry.log_change()
         return employee
 
-    def manage_documentation(self, action: str, employee, document,ip: str, expiry_date=None):
+    def add_managed_department(self, department):
+        if department not in self._managed_departments:
+            department._managed_by = self
+            self._managed_departments.append(department)
+
+    def manage_documentation(self, action: str, employee, document, ip: str, expiry_date=None):
         # access check
         if not self._is_logged_in or self._access_role is None:
             raise PermissionError("Not authorised")
@@ -569,11 +574,18 @@ class AuthorisedHRPersonnel(User):
         if action not in ("upload", "set_expiry", "remove"):
             raise ValueError("Invalid action")
 
-        exists = any(d._doc_id == document._doc_id for d in employee._documents)
-        if action == "upload" and exists:
-            raise ValueError("Document already uploaded")
-        if action != "upload" and not exists:
-            raise ValueError("Document not found")
+        stored = next((d for d in employee._documents
+                       if d._doc_id == document._doc_id), None)
+        if action == "upload":
+            if stored is not None:
+                raise ValueError("Document already uploaded")
+            if not (document._file_name or "").lower().endswith(
+                    (".pdf", ".jpg", ".jpeg", ".png")):
+                raise ValueError("Only PDF, JPG or PNG files are allowed")
+        else:
+            if stored is None:
+                raise ValueError("Document not found")
+            document = stored   # act on the copy the employee holds
         if action == "set_expiry" and expiry_date is None:
             raise ValueError("Expiry date is required")
         if (action != "remove" and expiry_date is not None
@@ -581,19 +593,24 @@ class AuthorisedHRPersonnel(User):
             raise ValueError("Expiry date cannot be in the past")
 
         # perform the action
+        old_value = new_value = ""
         if action == "remove":
-            employee._documents = [d for d in employee._documents
-                                   if d._doc_id != document._doc_id]
+            employee._documents.remove(document)
+            old_value = document._file_name
         else:
             if action == "upload":
                 document.upload()
                 employee._documents.append(document)
+                new_value = document._file_name
             if expiry_date is not None:
+                if action == "set_expiry":
+                    old_value = str(document._expiry_date or "")
+                    new_value = str(expiry_date)
                 document.set_expiry(expiry_date)
 
         # audit
         entry = Audit(str(uuid.uuid4()), document._doc_id, datetime.now(),
-                      ip, f"DOCUMENT_{action.upper()}", "", document._file_name)
+                      ip, f"DOCUMENT_{action.upper()}", old_value, new_value)
         entry._performed_by = self
         entry.log_change()
         return document
@@ -611,6 +628,8 @@ class AuthorisedHRPersonnel(User):
             raise ValueError("Employee is not managed by this user")
         if not isinstance(manager, Manager):
             raise ValueError("Supervisor must be a Manager")
+        if manager not in self._managed_employees:
+            raise ValueError("Supervisor is not managed by this user")
         if manager is employee:
             raise ValueError("An employee cannot supervise themselves")
         if employee._employee_status == EmployeeStatus.TERMINATED:
@@ -630,6 +649,10 @@ class AuthorisedHRPersonnel(User):
         # update
         old_supervisor = employee._supervisor
         employee._supervisor = manager
+        if old_supervisor is not None and employee in old_supervisor._supervised_employees:
+            old_supervisor._supervised_employees.remove(employee)
+        if employee not in manager._supervised_employees:
+            manager._supervised_employees.append(employee)
 
         # audit
         old_id = old_supervisor._employee_id if old_supervisor else ""
@@ -640,6 +663,8 @@ class AuthorisedHRPersonnel(User):
         return employee
 
     def configure_review_cycle(self, cycle_type, start_date, end_date, ip: str):
+        cycle._configured_by = self
+
         # access check
         if not self._is_logged_in or self._access_role is None:
             raise PermissionError("Not authorised")
@@ -693,13 +718,15 @@ class AuthorisedHRPersonnel(User):
             raise PermissionError("Salary read access denied")
 
         # create
-        report_classes = {ReportType.ACCOUNTING: AccountingReport,
-                          ReportType.STAFFING: StaffingReport}
-        report = report_classes[report_type](
-            str(uuid.uuid4()), period_start, period_end
-        )
+        if report_type == ReportType.ACCOUNTING:
+            report = AccountingReport(str(uuid.uuid4()), period_start, period_end,
+                                    date.today(), 0.0, [], [])
+        else:
+            report = StaffingReport(str(uuid.uuid4()), period_start, period_end,
+                                    date.today(), 0, 0, 0, [])
         report.generate()
         report.save()
+        report._generated_by = self
         self._reports.append(report)
 
         # audit
@@ -731,9 +758,9 @@ class AuthorisedHRPersonnel(User):
 
         # export
         if file_format == "PDF":
-            exported_file = report.export_PDF()
+            exported_file = report.export_pdf()
         else:
-            exported_file = report.export_CSV()
+            exported_file = report.export_csv()
 
         # audit
         entry = Audit(str(uuid.uuid4()), report._report_id, datetime.now(),
@@ -820,6 +847,9 @@ class Document:
     def add_employee(self, employee):
         pass
 
+    def set_expiry(self, expiry_date):
+        pass
+    
     def upload(self):
         pass
 
