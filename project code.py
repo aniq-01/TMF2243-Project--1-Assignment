@@ -1967,36 +1967,55 @@ class AccountingReport(Report):
         ]
         return self._salary_details
 
-    def calculate_total(self):
-        details = self.get_salary_details()
+    def calculate_total(self)-> float:
+        details = (
+            self._salary_details
+            if getattr(self, "_salary_details", None) is not None
+            else self.get_salary_details()
+        )
         self._total_gross_pay = round(sum(row["salary"] for row in details), 2)
-        return self._total_gross_pay
+        return self._total_gross_pa
 
-    def calculate_role_cost(self):
-        details = self.get_salary_details()
-        self._total_pay_by_role = {role: round(sum(r["salary"] for r in details if r["role"] == role), 2)
-                                   for role in self.ROLE_NAMES}
+    def calculate_role_cost(self)-> dict[str, float]:
+        details = (
+            self._salary_details
+            if getattr(self, "_salary_details", None) is not None
+            else self.get_salary_details()
+        )
+        totals: dict[str, float] = {role: 0.0 for role in self.ROLE_NAMES}
+        for row in details:
+            role = row["role"]
+            totals[role] = totals.get(role, 0.0) + row["salary"]
+
+        self._total_pay_by_role = {role: round(amount, 2) for role, amount in totals.items()}
         return self._total_pay_by_role
 
-    def calculate_shift_cost(self):
-        details = self.get_salary_details()
-        self._total_pay_by_shift = {
-            shift.value: round(sum(r["salary"] for r in details if r["shift"] == shift.value), 2)
-            for shift in ShiftType
-        }
+    def calculate_shift_cost(self)-> dict[str, float]:
+        details = (
+            self._salary_details
+            if getattr(self, "_salary_details", None) is not None
+            else self.get_salary_details()
+        )
+        totals: dict[str, float] = {shift.value: 0.0 for shift in ShiftType}
+        for row in details:
+            shift = row["shift"]
+            totals[shift] = totals.get(shift, 0.0) + row["salary"]
+
+        self._total_pay_by_shift = {shift: round(amount, 2) for shift, amount in totals.items()}
         return self._total_pay_by_shift
 
-    def generate(self):
-        self.get_salary_details()
-        self.calculate_total()
-        self.calculate_role_cost()
-        self.calculate_shift_cost()
+    def generate(self)-> dict:
+        self._salary_details = None
+        details = self.get_salary_details()
+        total = self.calculate_total()
+        by_role = self.calculate_role_cost()
+        by_shift = self.calculate_shift_cost()
         self._report_data = {
-            "salary_details": self._salary_details,
+            "salary_details": details,
             "salary_basis": "Monthly salary, prorated by covered calendar days for partial months",
-            "total_gross_pay": self._total_gross_pay,
-            "payroll_by_role": self._total_pay_by_role,
-            "payroll_by_shift": self._total_pay_by_shift,
+            "total_gross_pay": total,
+            "payroll_by_role": by_role,
+            "payroll_by_shift": by_shift,
         }
         return self._report_data
 
@@ -2019,43 +2038,69 @@ class StaffingReport(Report):
         self._role_shift_matrix = role_shift_matrix
         # <<use>> Employee, ShiftRoster
 
-    def build_matrix(self):
-        employees = [e for e in self._get_employees() if e._employee_status == EmployeeStatus.ACTIVE]
-        self._role_shift_matrix = {
-            role: {shift.value: sum(1 for e in employees
-                                    if type(e).__name__ == role and e._shift_type == shift)
-                   for shift in ShiftType}
+    def build_matrix(self)-> dict[str, dict[str, int]]:
+        employees = [
+            e for e in self._get_employees()
+            if e._employee_status == EmployeeStatus.ACTIVE
+        ]
+        matrix: dict[str, dict[str, int]] = {
+            role: {shift.value: 0 for shift in ShiftType}
             for role in self.ROLE_NAMES
         }
+        for e in employees:
+            role = type(e).__name__
+            shift_val = e._shift_type.value
+            if role in matrix and shift_val in matrix[role]:
+                matrix[role][shift_val] += 1
+
+        self._role_shift_matrix = matrix
         return self._role_shift_matrix
 
-    def calculate_headcount(self):
-        self._total_headcount = sum(1 for e in self._get_employees()
-                                    if e._employee_status == EmployeeStatus.ACTIVE)
+    def calculate_headcount(self) -> int:
+        self._total_headcount = sum(
+            1 for e in self._get_employees()
+            if e._employee_status == EmployeeStatus.ACTIVE
+        )
         return self._total_headcount
 
-    def calculate_distribution_role(self):
-        employees = [e for e in self._get_employees() if e._employee_status == EmployeeStatus.ACTIVE]
-        self._headcount_role = {role: sum(1 for e in employees if type(e).__name__ == role)
-                                for role in self.ROLE_NAMES}
+    def calculate_distribution_role(self) -> dict[str, int]:
+        employees = [
+            e for e in self._get_employees()
+            if e._employee_status == EmployeeStatus.ACTIVE
+        ]
+        counts: dict[str, int] = {role: 0 for role in self.ROLE_NAMES}
+        for e in employees:
+            role = type(e).__name__
+            if role in counts:
+                counts[role] += 1
+
+        self._headcount_role = counts
         return self._headcount_role
 
-    def calculate_distribution_shift(self):
-        employees = [e for e in self._get_employees() if e._employee_status == EmployeeStatus.ACTIVE]
-        self._headcount_shift = {shift.value: sum(1 for e in employees if e._shift_type == shift)
-                                 for shift in ShiftType}
+    def calculate_distribution_shift(self) -> dict[str, int]:
+        employees = [
+            e for e in self._get_employees()
+            if e._employee_status == EmployeeStatus.ACTIVE
+        ]
+        counts: dict[str, int] = {shift.value: 0 for shift in ShiftType}
+        for e in employees:
+            shift_val = e._shift_type.value
+            if shift_val in counts:
+                counts[shift_val] += 1
+
+        self._headcount_shift = counts
         return self._headcount_shift
 
-    def generate(self):
-        self.calculate_headcount()
-        self.calculate_distribution_role()
-        self.calculate_distribution_shift()
-        self.build_matrix()
+    def generate(self) -> dict:
+        total = self.calculate_headcount()
+        by_role = self.calculate_distribution_role()
+        by_shift = self.calculate_distribution_shift()
+        matrix = self.build_matrix()
         self._report_data = {
-            "total_active_headcount": self._total_headcount,
-            "headcount_by_role": self._headcount_role,
-            "headcount_by_shift": self._headcount_shift,
-            "role_shift_matrix": self._role_shift_matrix,
+            "total_active_headcount": total,
+            "headcount_by_role": by_role,
+            "headcount_by_shift": by_shift,
+            "role_shift_matrix": matrix,
         }
         return self._report_data
 
@@ -2073,15 +2118,21 @@ class ReportSchedule:
         self._email_queue: list[dict] = []
         self._is_active = False
 
-    def configure(self):
+    def configure(self)-> "ReportSchedule":
         if not self._schedule_id or not isinstance(self._report_type, ReportType):
             raise ValueError("Schedule ID and valid report type are required")
         if not isinstance(self._frequency, Frequency):
             raise ValueError("Frequency must be WEEKLY or MONTHLY")
-        if not isinstance(self._next_run_date, date):
+        if not isinstance(self._next_run_date, date) or isinstance(self._next_run_date, datetime):
             raise ValueError("A valid next run date is required")
-        if not self._recipient_email or any(not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email)
-                                            for email in self._recipient_email):
+        if (
+            not isinstance(self._recipient_email, list)
+            or not self._recipient_email
+            or any(
+                not isinstance(email, str) or not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email)
+                for email in self._recipient_email
+            )
+        ):
             raise ValueError("At least one valid recipient email is required")
         if self._configured_by is None:
             raise ValueError("A manager must configure the report schedule")
@@ -2092,22 +2143,29 @@ class ReportSchedule:
         self._is_active = True
         return self
 
-    def run_scheduled(self, run_date=None):
+    def run_scheduled(self, run_date: date | None = None) -> Report | None:
         run_date = run_date or date.today()
         if not self._is_active:
             raise ValueError("Report schedule is not active")
+        if self._configured_by is None:
+            raise ValueError("A manager must configure the report schedule")
         if run_date < self._next_run_date:
             return None
+
         manager = self._configured_by
         team = list(manager._supervised_employees)
-        if manager not in team and manager._employee_status == EmployeeStatus.ACTIVE:
+        if manager not in team and getattr(manager, "_employee_status", None) == EmployeeStatus.ACTIVE:
             team.append(manager)
+
         if self._report_type == ReportType.ACCOUNTING:
-            report = AccountingReport(str(uuid.uuid4()), self._next_run_date, run_date,
-                                      run_date, 0.0, [], [])
+            report = AccountingReport(
+                str(uuid.uuid4()), self._next_run_date, run_date, run_date, 0.0, {}, {}
+            )
         else:
-            report = StaffingReport(str(uuid.uuid4()), self._next_run_date, run_date,
-                                    run_date, 0, 0, 0, [])
+            report = StaffingReport(
+                str(uuid.uuid4()), self._next_run_date, run_date, run_date, 0, {}, {}, {}
+            )
+
         report._source_employees = team
         report._generated_by = manager
         report._schedule = self
@@ -2115,27 +2173,32 @@ class ReportSchedule:
         report.save()
         self._reports.append(report)
         self.send_email(report)
-        if self._frequency == Frequency.WEEKLY:
-            self._next_run_date = run_date + timedelta(days=7)
-        else:
-            year, month = run_date.year, run_date.month + 1
-            if month == 13:
-                year, month = year + 1, 1
-            import calendar
-            day = min(self._next_run_date.day, calendar.monthrange(year, month)[1])
-            self._next_run_date = date(year, month, day)
+
+        anchor_day = self._next_run_date.day
+        next_date = self._next_run_date
+        while next_date <= run_date:
+            if self._frequency == Frequency.WEEKLY:
+                next_date = next_date + timedelta(days=7)
+            else:
+                year = next_date.year + (1 if next_date.month == 12 else 0)
+                month = 1 if next_date.month == 12 else next_date.month + 1
+                day = min(anchor_day, calendar.monthrange(year, month)[1])
+                next_date = date(year, month, day)
+        self._next_run_date = next_date
         return report
 
-    def send_email(self, report=None):
+    def send_email(self, report: Report | None = None) -> dict:
         if not self._recipient_email:
             raise ValueError("No report recipients configured")
         if report is None:
             report = self._reports[-1] if self._reports else None
         if report is None:
             raise ValueError("No generated report is available to send")
-        message = {"recipients": list(self._recipient_email),
-                   "subject": f"EMS {type(report).__name__} - {report._period_start} to {report._period_end}",
-                   "report_id": report._report_id,
-                   "attachment_csv": report.export_csv()}
+        message = {
+            "recipients": list(self._recipient_email),
+            "subject": f"EMS {type(report).__name__} - {report._period_start} to {report._period_end}",
+            "report_id": report._report_id,
+            "attachment_csv": report.export_csv(),
+        }
         self._email_queue.append(message)
         return message
