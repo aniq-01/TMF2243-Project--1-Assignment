@@ -1259,16 +1259,17 @@ class Shift:
             raise ValueError("Valid shift start and end times are required")
         if time_end <= time_start:
             raise ValueError("Shift end time must be after start time")
+
         self._shift_id = shift_id
         self._shift_type = shift_type
         self._time_start = time_start
         self._time_end = time_end
-        self._rosters: list[ShiftRoster] = []
-        self._coverage_alerts: list[CoverageAlert] = []
-    
-    def get_duration(self):
-        """Return the shift duration as a timedelta."""
-        return datetime.combine(date.today(), self._time_end) - datetime.combine(date.today(), self._time_start)
+        self._rosters: list[ShiftRoster] = []            # defines 0..*
+        self._coverage_alerts: list[CoverageAlert] = []  # raised for 0..*
+
+    def get_duration(self) -> timedelta:
+        return (datetime.combine(date.today(), self._time_end)
+                - datetime.combine(date.today(), self._time_start))
 
 
 class ShiftRoster:
@@ -1285,63 +1286,81 @@ class ShiftRoster:
 
     def manage_shift(self, employee=None, shift=None, assigned_by=None, action="assign", other_roster=None):
         action = action.lower()
+
         if action == "swap":
-            if other_roster is None or self._employee is None or other_roster._employee is None:
+            if (other_roster is None or other_roster is self
+                    or self._employee is None or other_roster._employee is None):
                 raise ValueError("Two existing rosters are required for a swap")
             if self._date != other_roster._date:
                 raise ValueError("Shifts can only be swapped on the same date")
             if self._shift is None or other_roster._shift is None:
                 raise ValueError("Both rosters must have assigned shifts")
+            if self._is_unavailable or other_roster._is_unavailable:
+                raise ValueError("Cannot swap an unavailable roster")
+
             old_a, old_b = self._shift, other_roster._shift
             old_override_a, old_override_b = self._is_override, other_roster._is_override
-            self._shift, other_roster._shift = other_roster._shift, self._shift
+            self._shift, other_roster._shift = old_b, old_a
             self._is_override = other_roster._is_override = True
             try:
-                self.validate_shift(self._employee, self._shift, self._assigned_by)
-                other_roster.validate_shift(other_roster._employee, other_roster._shift, other_roster._assigned_by)
-            except Exception:
+                self.validate_shift()
+                other_roster.validate_shift()
+            except ValueError:
                 self._shift, other_roster._shift = old_a, old_b
                 self._is_override, other_roster._is_override = old_override_a, old_override_b
                 raise
+
+            # keep each Shift's roster list in step
+            if old_a is not old_b:
+                for roster, old, new in ((self, old_a, old_b), (other_roster, old_b, old_a)):
+                    if roster in old._rosters:
+                        old._rosters.remove(roster)
+                    new._rosters.append(roster)
             return self, other_roster
-        
+
         if action not in ("assign", "override", "unavailable"):
             raise ValueError("Action must be assign, override, unavailable or swap")
-        if employee is None:
-            employee = self._employee
-        if assigned_by is None:
-            assigned_by = self._assigned_by
-        if employee is None or assigned_by is None:
-            raise ValueError("Employee and assigning manager are required")
+        employee = employee or self._employee
+        assigned_by = assigned_by or self._assigned_by
+        if not isinstance(employee, Employee) or not isinstance(assigned_by, Manager):
+            raise ValueError("A valid employee and manager are required")
+
         if action == "unavailable":
-            if not isinstance(employee, Employee) or not isinstance(assigned_by, Manager):
-                raise ValueError("A valid employee and manager are required")
-            self._employee, self._assigned_by = employee, assigned_by
-            self._shift = None
+            shift = None
             self._is_unavailable = True
-            if self not in employee._shift_rosters:
-                employee._shift_rosters.append(self)
-            if self not in assigned_by._assigned_rosters:
-                assigned_by._assigned_rosters.append(self)
         else:
             if shift is None:
                 raise ValueError("A shift is required")
+            if self._is_unavailable:
+                raise ValueError("Employee is unavailable for this roster")
+            old_override = self._is_override
             self._is_override = action == "override"
-            self._is_unavailable = False
-            self.validate_shift(employee, shift, assigned_by)
-            self._employee, self._shift, self._assigned_by = employee, shift, assigned_by
-            if self not in employee._shift_rosters:
-                employee._shift_rosters.append(self)
-            if self not in shift._rosters:
-                shift._rosters.append(self)
-            if self not in assigned_by._assigned_rosters:
-                assigned_by._assigned_rosters.append(self)
+            try:
+                self.validate_shift(employee, shift, assigned_by)
+            except ValueError:
+                self._is_override = old_override
+                raise
+
+        # remove old links
+        for owner, attr in ((self._employee, "_shift_rosters"),
+                            (self._shift, "_rosters"),
+                            (self._assigned_by, "_assigned_rosters")):
+            if owner is not None and self in getattr(owner, attr):
+                getattr(owner, attr).remove(self)
+
+        # save and add new links
+        self._employee, self._shift, self._assigned_by = employee, shift, assigned_by
+        employee._shift_rosters.append(self)
+        if shift is not None:
+            shift._rosters.append(self)
+        assigned_by._assigned_rosters.append(self)
         return self
 
     def validate_shift(self, employee=None, shift=None, assigned_by=None):
         employee = employee or self._employee
         shift = shift or self._shift
         assigned_by = assigned_by or self._assigned_by
+
         if employee is None or shift is None or assigned_by is None:
             raise ValueError("Employee, shift and assigning manager are required")
         if not isinstance(shift, Shift) or not isinstance(shift._shift_type, ShiftType):
@@ -1352,85 +1371,82 @@ class ShiftRoster:
             raise ValueError("Only active employees can be scheduled")
         if not self._is_override and employee._shift_type != shift._shift_type:
             raise ValueError("Shift differs from the employee's default shift; use an override")
+
+        # one roster entry per employee per day (FR-SFT-002)
         for existing in employee._shift_rosters:
-            if existing is self:
-                continue
-            if existing._date == self._date and not existing._is_unavailable:
-                raise ValueError("Employee already has a shift on this date")
+            if existing is not self and existing._date == self._date:
+                raise ValueError("Employee already has a shift or is unavailable on this date")
         return True
 
-    def check_coverage(self, required_roles=("Cook",), managers=None):
-        """Check whether at least one active employee of each required role is rostered."""
+    def check_coverage(self, required_roles=("Cook",), managers=None):  # <<create>> CoverageAlert
         if self._shift is None:
             raise ValueError("A shift is required to check coverage")
         if isinstance(required_roles, str):
             required_roles = (required_roles,)
-        rostered = [r._employee for r in self._shift._rosters
-                    if r._date == self._date and not r._is_unavailable and r._employee is not None
-                    and r._employee._employee_status == EmployeeStatus.ACTIVE]
+        managers = list(managers or ([self._assigned_by] if self._assigned_by else []))
+        if not managers:
+            raise ValueError("At least one manager is required")
+
+        rostered_roles = {
+            type(r._employee).__name__
+            for r in self._shift._rosters
+            if r._date == self._date
+            and not r._is_unavailable
+            and r._employee is not None
+            and r._employee._employee_status == EmployeeStatus.ACTIVE
+        }
+
         alerts = []
         for role_name in required_roles:
-            if not any(type(emp).__name__ == role_name for emp in rostered):
+            if role_name in rostered_roles:
+                continue
+
+            shift_type = self._shift._shift_type
+            alert_id = f"ALERT-{self._date.isoformat()}-{shift_type.value}-{role_name}"
+            alert = next((a for a in self._shift._coverage_alerts
+                          if a._alert_id == alert_id), None)
+
+            if alert is None:   # create it only once
                 alert = CoverageAlert(
-                    f"ALERT-{self._date.isoformat()}-{self._shift._shift_type.value}-{role_name}",
-                    self._date, self._shift._shift_type, role_name,
-                    f"No {role_name} is scheduled for the {self._shift._shift_type.value.title()} shift on {self._date}."
-                )
+                    alert_id, self._date, shift_type, role_name,
+                    f"No {role_name} is scheduled for the "
+                    f"{shift_type.value.title()} shift on {self._date}.")
                 alert._shift = self._shift
-                alert._managers = list(managers or ([self._assigned_by] if self._assigned_by else []))
+                alert._managers = managers
                 alert.trigger_alert()
-                if not any(a._alert_id == alert._alert_id for a in self._shift._coverage_alerts):
-                    self._shift._coverage_alerts.append(alert)
-                alerts.append(alert)
+                self._shift._coverage_alerts.append(alert)
+
+            alerts.append(alert)
         return alerts
     
     def view_shift_roster(self, roster_date=None, employees=None):
-        """Return this roster, or all roster entries for a date when employees is supplied."""
+        # daily view: every roster entry for one date
         if employees is not None:
             target_date = roster_date or self._date
-            rows = []
-            for employee in employees:
-                for roster in employee._shift_rosters:
-                    if roster._date == target_date:
-                        rows.append(roster.view_shift_roster())
-            return sorted(rows, key=lambda row: (row["shift_type"] or "", row["employee_name"]))
-        if self._employee is None:
-            raise ValueError("Roster has no employee")
-        return {
-            "roster_id": self._roster_id,
-            "date": self._date,
-            "employee_id": self._employee._employee_id,
-            "employee_name": f"{self._employee._first_name} {self._employee._last_name}",
-            "role": type(self._employee).__name__,
-            "shift_id": self._shift._shift_id if self._shift else None,
-            "shift_type": self._shift._shift_type.value if self._shift else None,
-            "start_time": self._shift._time_start if self._shift else None,
-            "end_time": self._shift._time_end if self._shift else None,
-            "is_override": self._is_override,
-            "is_unavailable": self._is_unavailable,
-        }
+            rows = [
+                roster.view_shift_roster()
+                for employee in employees
+                for roster in employee._shift_rosters
+                if roster._date == target_date
+            ]
+            order = {"MORNING": 0, "AFTERNOON": 1, None: 2}   # unavailable last
+            return sorted(rows, key=lambda row: (order[row["shift_type"]], row["employee_name"]))
 
-    def view_shift_roster(self, roster_date=None, employees=None):
-        if employees is not None:
-            target_date = roster_date or self._date
-            rows = []
-            for employee in employees:
-                for roster in employee._shift_rosters:
-                    if roster._date == target_date:
-                        rows.append(roster.view_shift_roster())
-            return sorted(rows, key=lambda row: (row["shift_type"] or "", row["employee_name"]))
+        # single entry
         if self._employee is None:
             raise ValueError("Roster has no employee")
+
+        shift = self._shift
         return {
             "roster_id": self._roster_id,
             "date": self._date,
             "employee_id": self._employee._employee_id,
             "employee_name": f"{self._employee._first_name} {self._employee._last_name}",
             "role": type(self._employee).__name__,
-            "shift_id": self._shift._shift_id if self._shift else None,
-            "shift_type": self._shift._shift_type.value if self._shift else None,
-            "start_time": self._shift._time_start if self._shift else None,
-            "end_time": self._shift._time_end if self._shift else None,
+            "shift_id": shift._shift_id if shift else None,
+            "shift_type": shift._shift_type.value if shift else None,
+            "start_time": shift._time_start if shift else None,
+            "end_time": shift._time_end if shift else None,
             "is_override": self._is_override,
             "is_unavailable": self._is_unavailable,
         }
@@ -1438,25 +1454,31 @@ class ShiftRoster:
     @classmethod
     def create_recurring(cls, employee, shift, assigned_by, start_date, end_date,
                          roster_id_prefix, weekdays=tuple(range(7))):
-        """Create recurring dated rosters over a date range.
-
-        weekdays uses Python's weekday numbering: Monday=0 through Sunday=6.
-        The default creates an assignment for every day in the selected range.
-        """
-        if not isinstance(start_date, date) or not isinstance(end_date, date) or end_date < start_date:
+        """Create one roster per matching date. weekdays: Monday=0 to Sunday=6."""
+        if (not isinstance(start_date, date) or not isinstance(end_date, date)
+                or end_date < start_date):
             raise ValueError("A valid recurring date range is required")
         if not roster_id_prefix:
             raise ValueError("Roster ID prefix is required")
-        if any(day not in range(7) for day in weekdays):
+        if not weekdays or any(day not in range(7) for day in weekdays):
             raise ValueError("Weekdays must be between 0 (Monday) and 6 (Sunday)")
+
         created = []
         current = start_date
-        while current <= end_date:
-            if current.weekday() in weekdays:
-                roster = cls(f"{roster_id_prefix}-{current:%Y%m%d}", current, False, False)
-                roster.manage_shift(employee, shift, assigned_by, action="assign")
-                created.append(roster)
-            current += timedelta(days=1)
+        try:
+            while current <= end_date:
+                if current.weekday() in weekdays:
+                    roster = cls(f"{roster_id_prefix}-{current:%Y%m%d}", current, False, False)
+                    roster.manage_shift(employee, shift, assigned_by)
+                    created.append(roster)
+                current += timedelta(days=1)
+        except ValueError:
+            # undo the entries already created
+            for roster in created:
+                employee._shift_rosters.remove(roster)
+                shift._rosters.remove(roster)
+                assigned_by._assigned_rosters.remove(roster)
+            raise
         return created
 
 
@@ -1473,6 +1495,9 @@ class CoverageAlert:
     def trigger_alert(self):
         if not self._alert_id or not self._message:
             raise ValueError("Alert ID and message are required")
+        if not self._managers:
+            raise ValueError("At least one manager is required")
+
         for manager in self._managers:
             if self not in manager._coverage_alerts:
                 manager._coverage_alerts.append(self)
