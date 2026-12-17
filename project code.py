@@ -2362,3 +2362,7 @@ class ReportSchedule:
         }
         self._email_queue.append(message)
         return message
+
+
+if __name__ == "__main__":
+    print("Hello World")
