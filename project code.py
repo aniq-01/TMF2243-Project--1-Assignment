@@ -1661,7 +1661,7 @@ class PerformanceScore:
         self._score = score
 
     def get_score(self):
-        pass
+        return self._score
 
 
 class PerformanceReview:
@@ -1676,13 +1676,24 @@ class PerformanceReview:
         self._manager: Manager | None = None              # scored by 1
 
     def log_performance(self):
-        pass
-
-    def add_score(self):
-        pass
-
+        if not self._scores:
+            raise ValueError("Add at least one score first")
+        self.calculate_overall()
+        self._employee._performance_reviews.append(self)
+        print(f"Saved review {self._review_id}, overall {self._overall_score}")
+    
+    def add_score(self, criteria: str, score: int):
+        if not 0 <= score <= 100:
+            raise ValueError("Score must be 0 to 100")
+        self._scores.append(PerformanceScore(criteria, score))
+        print(f"Added {criteria}: {score}")
+    
     def calculate_overall(self):
-        pass
+        if not self._scores:
+            raise ValueError("No scores yet")
+        total = sum(s.get_score() for s in self._scores)
+        self._overall_score = round(total / len(self._scores), 2)
+        return self._overall_score
 
 
 class ReviewCycle:
@@ -1694,8 +1705,17 @@ class ReviewCycle:
         self._reviews: list[PerformanceReview] = []               # contains 0..*
         self._configured_by: AuthorisedHRPersonnel | None = None  # configured by 1
 
-    def configure_cycle(self):
-        pass
+    def configure_cycle(self, cycle_type=None, start_date=None, end_date=None):
+        # use the new values if given or else keep the current ones
+        cycle_type = cycle_type or self._cycle_type
+        start_date = start_date or self._start_date
+        end_date = end_date or self._end_date
+        if end_date <= start_date:
+            raise ValueError("End date must be after start date")
+        self._cycle_type = cycle_type
+        self._start_date = start_date
+        self._end_date = end_date
+        print(f"Review cycle set to {cycle_type.value}")
 
 
 class Warning:
@@ -1712,10 +1732,13 @@ class Warning:
         self._signed_acknowledgement_file = signed_acknowledgement_file
 
     def issue_warning(self):
-        pass
+        print(f"{self._warning_type.value} warning issued on {self._issued_date}")
 
-    def upload_acknowledgement(self):
-        pass
+    def upload_acknowledgement(self, file_name: str):
+        if not file_name:
+            raise ValueError("File name required")
+        self._signed_acknowledgement_file = file_name
+        print(f"Acknowledgement file uploaded: {file_name}")
 
 
 class DisciplinaryIncident:
@@ -1729,7 +1752,10 @@ class DisciplinaryIncident:
         self._logged_by: Manager | None = None            # logged by 1
 
     def log_incident(self):
-        pass
+        if self._employee is None:
+            raise ValueError("Incident needs an employee")
+        self._employee._disciplinary_incidents.append(self)
+        print(f"Incident {self._incident_id} logged: {self._incident_type}")
 
 
 # ==============================================================================
