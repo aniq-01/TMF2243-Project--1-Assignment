@@ -1,7 +1,7 @@
 """Employee Management System (EMS) — Combined Domain Models."""
 from __future__ import annotations
 
-from abc import ABC
+from abc import ABC, abstractmethod
 from datetime import date, datetime, time, timedelta
 from enum import Enum
 
@@ -25,6 +25,7 @@ from io import StringIO
 from io import BytesIO
 from reportlab.lib.pagesizes import A4
 from reportlab.pdfgen import canvas
+import textwrap
 
 # ==============================================================================
 # Enumerations
@@ -1802,6 +1803,7 @@ class Report(ABC):
     """Abstract base class for reports."""
     """Base class for generated reports. Reports are retained in in-memory storage."""
 
+    ROLE_NAMES = ("Manager", "Mechanic", "Attendant", "Cook")
     _report_storage: dict[str, "Report"] = {}
 
     def __init__(self, report_id: str, period_start: date, period_end: date, generated_date: date):
@@ -1817,29 +1819,44 @@ class Report(ABC):
         self._report_data: dict = {}
 
     def _get_employees(self):
-        if self._source_employees is not None:
+        if self._source_employees is not None:      # scheduled report: manager's team
             return list(self._source_employees)
-        if self._generated_by is None:
+        if self._generated_by is None:              # nobody to get employees from
             raise ValueError("Report must be linked to its generator before generation")
-        return list(self._generated_by._managed_employees)
-    
+        return list(self._generated_by._managed_employees)   # HR report
+
+    @abstractmethod
     def generate(self):
+        """Fill self._report_data and return it."""
         raise NotImplementedError("Subclasses must implement generate()")
 
     def save(self):
-        if not self._report_data:
+        if not self._report_data:                       # generate() must run first
             raise ValueError("Generate the report before saving it")
-        if self._report_id in Report._report_storage:
+        if self._report_id in Report._report_storage:   # no overwriting
             raise ValueError("A report with this ID already exists")
         Report._report_storage[self._report_id] = self
         return self
 
     def _format_report_text(self):
-        lines = [f"{type(self).__name__}", f"Report ID: {self._report_id}",
-                 f"Period: {self._period_start} to {self._period_end}",
-                 f"Generated: {self._generated_date}"]
+        lines = [type(self).__name__, f"Report ID: {self._report_id}",
+             f"Period: {self._period_start} to {self._period_end}",
+             f"Generated: {self._generated_date}"]
+
+        def show(d):
+            return ", ".join(f"{k}: {v}" for k, v in d.items())
+
         for key, value in self._report_data.items():
-            lines.append(f"{key.replace('_', ' ').title()}: {value}")
+            title = key.replace("_", " ").title()
+            if isinstance(value, list):            # salary_details
+                lines.append(f"{title}:")
+                lines += [f"  {show(row)}" for row in value]
+            elif isinstance(value, dict):          # totals, headcounts, matrix
+                lines.append(f"{title}:")
+                for k, v in value.items():
+                    lines.append(f"  {k}: {show(v) if isinstance(v, dict) else v}")
+            else:
+                lines.append(f"{title}: {value}")
         return "\n".join(lines)
 
     def export_pdf(self):
@@ -1847,14 +1864,17 @@ class Report(ABC):
             raise ValueError("Generate the report before exporting it")
         buffer = BytesIO()
         pdf = canvas.Canvas(buffer, pagesize=A4)
-        width, height = A4
+        height = A4[1]
         y = height - 55
+        pdf.setFont("Helvetica", 10)
         for line in self._format_report_text().splitlines():
-            if y < 55:
-                pdf.showPage()
-                y = height - 55
-            pdf.drawString(45, y, line[:115])
-            y -= 18
+            for part in textwrap.wrap(line, width=90, subsequent_indent="    "):
+                if y < 55:
+                    pdf.showPage()
+                    pdf.setFont("Helvetica", 10)   # a new page resets the font
+                    y = height - 55
+                pdf.drawString(45, y, part)
+                y -= 15
         pdf.save()
         return buffer.getvalue()
 
@@ -1867,9 +1887,29 @@ class Report(ABC):
         writer.writerow(["Report ID", self._report_id])
         writer.writerow(["Period Start", self._period_start])
         writer.writerow(["Period End", self._period_end])
-        writer.writerow([])
+
+        def safe(x):   # stop spreadsheets running text as a formula
+            if isinstance(x, str) and x.startswith(("=", "+", "-", "@")):
+                return "'" + x
+            return x
+
         for key, value in self._report_data.items():
-            writer.writerow([key.replace("_", " ").title(), repr(value)])
+            writer.writerow([])
+            title = key.replace("_", " ").title()
+            if isinstance(value, list):            # salary_details
+                writer.writerow([title])
+                if value:
+                    writer.writerow(value[0].keys())
+                    writer.writerows([safe(x) for x in row.values()] for row in value)
+            elif isinstance(value, dict):
+                writer.writerow([title])
+                for k, v in value.items():
+                    if isinstance(v, dict):        # role/shift matrix
+                        writer.writerow([k, *(f"{a}: {b}" for a, b in v.items())])
+                    else:
+                        writer.writerow([k, v])
+            else:
+                writer.writerow([title, value])
         return output.getvalue()
 
 
