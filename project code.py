@@ -6,6 +6,7 @@ from datetime import date, datetime, time, timedelta
 from enum import Enum
 
 import itertools
+import re
 
 # for mfa
 import uuid
@@ -940,8 +941,40 @@ class ContactInformation:
         self._emergency_contact_name = emergency_contact_name
         self._address: Address | None = None        # located at 1 (composition)
 
-    def update_information(self):
-        pass
+    def update_information(self, changes: dict):
+        contact_fields = ("mobile_number", "emergency_contact_number",
+                          "personal_email", "emergency_contact_name")
+        address_fields = ("street", "city", "state", "postal_code", "country")
+
+        # validate everything before changing anything
+        if not changes:
+            raise ValueError("No changes given")
+
+        for field, value in changes.items():
+            if field not in contact_fields + address_fields:
+                raise ValueError(f"Unknown field: {field}")
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"{field} cannot be empty")
+            if (field == "personal_email"
+                    and not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", value.strip())):
+                raise ValueError("Invalid email")
+            if (field in ("mobile_number", "emergency_contact_number")
+                    and not re.fullmatch(r"\+?[0-9][0-9 \-]{6,18}", value.strip())):
+                raise ValueError("Invalid phone number")
+            if field in address_fields and self._address is None:
+                raise ValueError("No address on record")
+
+        # apply the changes
+        changed = []
+        for field, value in changes.items():
+            target = self._address if field in address_fields else self
+            old_value = getattr(target, f"_{field}")
+            new_value = value.strip()
+            if old_value != new_value:
+                setattr(target, f"_{field}", new_value)
+                changed.append((field, old_value, new_value))
+
+        return changed  # (field, old, new), ready for audit logging
 
 
 class DocumentAlert:
@@ -951,10 +984,26 @@ class DocumentAlert:
         self._is_sent = is_sent
 
     def set_expiry_alert(self):
-        pass
+        if self._alert_date is None:
+            raise ValueError("Alert date is required")
 
-    def send_alert(self):
-        pass
+        # less than 30 days left before expiry, so alert today
+        if self._alert_date < date.today():
+            self._alert_date = date.today()
+
+        self._is_sent = False   # re-arm the alert
+
+    def send_alert(self, file_name: str, expiry_date: date):
+        if self._alert_date is None:
+            raise ValueError("Alert date is required")
+
+        # skip if already sent or not yet due
+        if self._is_sent or date.today() < self._alert_date:
+            return False
+
+        print(f"Alert: {file_name} expires on {expiry_date}")
+        self._is_sent = True
+        return True
 
 
 class Document:
@@ -967,19 +1016,49 @@ class Document:
         self._alert: DocumentAlert | None = None    # triggers 0..1 (composition)
 
     def add_employee(self, employee):
-        pass
+        if employee is None:
+            raise ValueError("Employee is required")
 
-    def set_expiry(self, expiry_date):
-        pass
+        # don't attach the same document twice
+        if any(d._doc_id == self._doc_id for d in employee._documents):
+            return False
+
+        employee._documents.append(self)
+        return True
+
+    def set_expiry(self, expiry_date: date):
+        if expiry_date is None:
+            raise ValueError("Expiry date is required")
+        if expiry_date < date.today():
+            raise ValueError("Expiry date cannot be in the past")
+
+        self._expiry_date = expiry_date
+
+        # a new alert replaces any old one, due 30 days before expiry
+        self._alert = DocumentAlert(
+            f"ALERT-{self._doc_id}",
+            expiry_date - timedelta(days=30),
+            False,
+        )
+        self._alert.set_expiry_alert()
     
     def upload(self):
-        pass
+        if not (self._file_name or "").lower().endswith(
+                (".pdf", ".jpg", ".jpeg", ".png")):
+            raise ValueError("Only PDF, JPG or PNG files are allowed")
 
-    def set_expiry(self):
-        pass
+        # validates the date and creates the alert
+        if self._expiry_date is not None:
+            self.set_expiry(self._expiry_date)
+
+        self._upload_date = date.today()
 
     def is_expiring_soon(self):
-        pass
+        if self._expiry_date is None:
+            return False
+
+        days_left = (self._expiry_date - date.today()).days
+        return 0 <= days_left <= 30
 
 
 class Employee(ABC):
@@ -1014,8 +1093,51 @@ class Employee(ABC):
         self._performance_reviews: list[PerformanceReview] = []      # evaluated in 0..*
         self._disciplinary_incidents: list[DisciplinaryIncident] = []  # subject of 0..*
 
-    def view_profile(self):
-        pass
+    def view_profile(self, viewer):
+        if viewer is None or not viewer._is_logged_in:
+            raise PermissionError("Not authorised")
+
+        role = viewer._access_role
+        is_own = self._user is not None and viewer is self._user
+        can_read = role is not None and any(
+            p._module == "Employee" and p._can_read for p in role._permissions)
+        if not is_own and not can_read:
+            raise PermissionError("Read access denied")
+
+        profile = {
+            "employee_id": self._employee_id,
+            "first_name": self._first_name,
+            "last_name": self._last_name,
+            "role": type(self).__name__,
+            "shift_type": self._shift_type.value,
+            "employee_status": self._employee_status.value,
+            "department": (self._department._department_name
+                           if self._department else None),
+            "supervisor_id": (self._supervisor._employee_id
+                              if self._supervisor else None),
+        }
+
+        if is_own or (role is not None and role._can_read_salary):
+            profile["salary"] = self._salary
+
+        contact = self._contact_information
+        if contact is not None:
+            profile["contact"] = {
+                key.lstrip("_"): value
+                for key, value in vars(contact).items() if key != "_address"
+            }
+            if contact._address is not None:
+                profile["address"] = {
+                    key.lstrip("_"): value
+                    for key, value in vars(contact._address).items()
+                }
+
+        profile["documents"] = [
+            {"file_name": d._file_name, "doc_type": d._doc_type,
+             "expiry_date": d._expiry_date}
+            for d in self._documents
+        ]
+        return profile
 
 
 # ==============================================================================
