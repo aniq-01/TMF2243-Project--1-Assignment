@@ -10,6 +10,9 @@ import re
 
 import calendar
 from calendar import monthrange
+import getpass
+import os
+
 # for mfa
 import uuid
 
@@ -783,8 +786,8 @@ class AuthorisedHRPersonnel(User):
         return exported_file
 
 class SuperAdministrator(AuthorisedHRPersonnel):
-    def __init__(self, user_id: str, email: str):
-        super().__init__(user_id, email)
+    def __init__(self, user_id: str, email: str, password: str):
+        super().__init__(user_id, email, password)
         self._assigned_roles: list[AccessRole] = []  # assigns 0..*
 
     # too much repetition, needs for new method just to shorten the code
@@ -2363,5 +2366,1123 @@ class ReportSchedule:
         return message
 
 
+IP = "127.0.0.1"
+MODULES = ["Employee", "Role", "Department", "Document", "Performance",
+           "Reporting", "Security", "Audit"]
+ROLE_FIELDS = {
+    "Manager": ("management_level", "Management level"),
+    "Mechanic": ("toolset", "Toolset"),
+    "Attendant": ("work_station", "Work station"),
+    "Cook": ("food_safety_certification_number", "Food safety certification no."),
+}
+CRITERIA_HINT = {
+    "Cook": "e.g. Food safety compliance, Speed",
+    "Mechanic": "e.g. Repair turnaround time, Quality",
+    "Attendant": "e.g. Customer service, Punctuality",
+    "Manager": "e.g. Leadership, Planning",
+}
+
+
+# ---------------------------------------------------------------- input helpers
+def ask(prompt, default=None, required=True):
+    while True:
+        suffix = f" [{default}]" if default else ""
+        raw = input(f"{prompt}{suffix}: ").strip()
+        if not raw and default is not None:
+            return default
+        if raw or not required:
+            return raw
+        print("  This field is required.")
+
+
+def parse_date(raw):
+    raw = raw.strip().lower()
+    if raw == "today":
+        return date.today()
+    if raw.startswith("+") and raw[1:].isdigit():
+        return date.today() + timedelta(days=int(raw[1:]))
+    return date.fromisoformat(raw)
+
+
+def ask_date(prompt, default=None, required=True):
+    while True:
+        raw = ask(f"{prompt} (YYYY-MM-DD, today, +N)", default, required)
+        if not raw:
+            return None
+        try:
+            return parse_date(raw)
+        except ValueError:
+            print("  Invalid date.")
+
+
+def ask_time(prompt):
+    while True:
+        raw = ask(f"{prompt} (HH:MM, blank = now)", required=False)
+        if not raw:
+            return datetime.now()
+        try:
+            h, m = raw.split(":")
+            return datetime.combine(date.today(), time(int(h), int(m)))
+        except ValueError:
+            print("  Use HH:MM.")
+
+
+def ask_float(prompt):
+    while True:
+        try:
+            return float(ask(prompt))
+        except ValueError:
+            print("  Enter a number.")
+
+
+def ask_int(prompt):
+    while True:
+        raw = ask(prompt)
+        if raw.lstrip("-").isdigit():
+            return int(raw)
+        print("  Enter a whole number.")
+
+
+def ask_yes(prompt):
+    return ask(f"{prompt} (y/n)", "n").lower().startswith("y")
+
+
+def ask_email(prompt, required=True):
+    while True:
+        raw = ask(prompt, required=required)
+        if not raw or re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", raw):
+            return raw
+        print("  Invalid email.")
+
+
+def ask_phone(prompt):
+    while True:
+        raw = ask(prompt)
+        if re.fullmatch(r"\+?[0-9][0-9 \-]{6,18}", raw):
+            return raw
+        print("  Invalid phone number.")
+
+
+def pick(title, items, label=str):
+    if not items:
+        print("  (nothing to choose from)")
+        return None
+    print(f"\n{title}")
+    for i, item in enumerate(items, 1):
+        print(f"  {i}. {label(item)}")
+    while True:
+        raw = input("Choose number (0 to cancel): ").strip()
+        if raw in ("", "0"):
+            return None
+        if raw.isdigit() and 1 <= int(raw) <= len(items):
+            return items[int(raw) - 1]
+        print("  Invalid choice.")
+
+
+def run_menu(title, options, back="Back"):
+    while True:
+        print(f"\n--- {title} ---")
+        for i, (name, _) in enumerate(options, 1):
+            print(f"  {i}. {name}")
+        print(f"  0. {back}")
+        raw = input("> ").strip()
+        if raw == "0":
+            return
+        if raw.isdigit() and 1 <= int(raw) <= len(options):
+            try:
+                options[int(raw) - 1][1]()
+            except (ValueError, PermissionError) as err:
+                print(f"  X {err}")
+            except Exception as err:   # keep the app alive
+                print(f"  X Unexpected error ({type(err).__name__}): {err}")
+        else:
+            print("  Invalid choice.")
+
+
+def show(data, indent=2):
+    pad = " " * indent
+    for key, value in data.items():
+        if isinstance(value, dict):
+            print(f"{pad}{key}:")
+            show(value, indent + 2)
+        elif isinstance(value, list):
+            print(f"{pad}{key}:" + ("" if value else " (none)"))
+            for item in value:
+                text = (", ".join(f"{a}: {b}" for a, b in item.items())
+                        if isinstance(item, dict) else str(item))
+                print(f"{pad}  - {text}")
+        else:
+            print(f"{pad}{key}: {value}")
+
+
+def elabel(e):
+    return (f"{e._employee_id}  {e._first_name} {e._last_name} "
+            f"({type(e).__name__}, {e._employee_status.value})")
+
+
+def audit(user, target, action, old="", new=""):
+    entry = Audit(str(uuid.uuid4()), target, datetime.now(), IP, action, old, new)
+    entry._performed_by = user
+    entry.log_change()
+
+
+def require(user, module, write=True):
+    role = user._access_role
+    if not user._is_logged_in or role is None:
+        raise PermissionError("Not authorised")
+    if not any(p._module == module and (p._can_write if write else p._can_read)
+               for p in role._permissions):
+        raise PermissionError(f"{'Write' if write else 'Read'} access denied")
+
+
+def make_role(role_id, name, can_read_salary, can_write_salary, perms):
+    role = AccessRole(role_id, name, can_read_salary, can_write_salary)
+    for i, (module, can_read, can_write) in enumerate(perms, 1):
+        role.manage_permission("add", Permission(f"{role_id}-P{i}", module, can_read, can_write))
+    return role
+
+
+# ------------------------------------------------------------------------- app
+class EMSApp:
+    def __init__(self):
+        self.users: list[User] = []
+        self.admins: list[SuperAdministrator] = []
+        self.employees: list[Employee] = []      # shared by HR and Super Admins
+        self.departments: list[Department] = []  # shared by HR and Super Admins
+        self.roles: list[AccessRole] = []        # shared by Super Admins
+        self.demo_accounts: list[tuple] = []
+        self._seq = itertools.count(1)
+        self._uid = itertools.count(10)
+        self.shifts = {
+            ShiftType.MORNING: Shift("S-AM", ShiftType.MORNING, time(8, 0), time(16, 0)),
+            ShiftType.AFTERNOON: Shift("S-PM", ShiftType.AFTERNOON, time(13, 0), time(21, 0)),
+        }
+        self._seed()
+
+    # ---------------------------------------------------------------- basics
+    def nid(self, prefix):
+        return f"{prefix}-{next(self._seq):05d}"
+
+    def employee_of(self, user):
+        return next((e for e in self.employees if e._user is user), None)
+
+    def cycles(self):
+        return [c for u in self.users if isinstance(u, AuthorisedHRPersonnel)
+                for c in u._review_cycles]
+
+    def team(self, mgr):
+        return [e for e in mgr._supervised_employees
+                if e._employee_status != EmployeeStatus.TERMINATED]
+
+    def active_staff(self):
+        return [e for e in self.employees if e._employee_status != EmployeeStatus.TERMINATED]
+
+    def provision_account(self, emp, email, password, actor=None):
+        if any(u._email.lower() == email.lower() for u in self.users):
+            raise ValueError("That login email is already in use")
+        user = User(f"U-{next(self._uid):03d}", email, password)
+        role = self.manager_role if isinstance(emp, Manager) else self.standard_role
+        user._access_role = role
+        role._users.append(user)
+        emp._user = user
+        self.users.append(user)
+        if not emp._leave_balances:
+            bal = LeaveBalance(self.nid("LB"), 14, 0, date.today().year)
+            bal._employee = emp
+            emp._leave_balances.append(bal)
+        if actor is not None:
+            audit(actor, emp._employee_id, "PROVISION_ACCOUNT", "", email)
+        return user
+
+    def sync_default_role(self, emp):
+        user = emp._user
+        if user is None or user._access_role not in (self.manager_role, self.standard_role):
+            return
+        new = self.manager_role if isinstance(emp, Manager) else self.standard_role
+        if new is not user._access_role:
+            if user in user._access_role._users:
+                user._access_role._users.remove(user)
+            user._access_role = new
+            new._users.append(user)
+
+    # ------------------------------------------------------------------ seed
+    def _seed(self):
+        today = date.today()
+        admin_role = make_role("ROLE-ADM", "Super Administrator", True, True, [
+            ("Security", True, True), ("Audit", True, False), ("Employee", True, True),
+            ("Role", True, True), ("Department", True, True), ("Document", True, True),
+            ("Performance", True, True), ("Reporting", True, False)])
+        for sid in ("111041", "113482", "110959"):
+            a = SuperAdministrator(sid, f"{sid}@siswa.unimas.my", f"Admin#{sid}")
+            a._access_role = admin_role
+            admin_role._users.append(a)
+            a._assigned_roles = self.roles
+            a._managed_employees = self.employees
+            a._managed_departments = self.departments
+            self.admins.append(a)
+            self.users.append(a)
+            self.demo_accounts.append(("Super Administrator", a._email, f"Admin#{sid}"))
+
+        boss = self.admins[0]
+        boss._is_logged_in = True          # seeding only
+        hr_role = make_role("ROLE-HR", "HR", True, True, [
+            ("Employee", True, True), ("Role", True, True), ("Department", True, True),
+            ("Document", True, True), ("Performance", True, True), ("Reporting", True, False)])
+        self.manager_role = make_role("ROLE-MGR", "Manager", True, True,
+                                      [("Employee", True, False), ("Reporting", True, False)])
+        self.standard_role = make_role("ROLE-STD", "Standard User", False, False,
+                                       [("Employee", False, False)])
+        for role in (hr_role, self.manager_role, self.standard_role):
+            boss.manage_access_role("create", role, IP)
+        boss.restrict_manager_salary_access(self.manager_role, False, False, IP)
+
+        hr = AuthorisedHRPersonnel("U-HR1", "hr@ems.my", "Hr#12345")
+        hr._managed_employees = self.employees
+        hr._managed_departments = self.departments
+        boss.manage_access_role("assign", hr_role, IP, user=hr)
+        self.users.append(hr)
+        self.demo_accounts.append(("HR", hr._email, "Hr#12345"))
+        boss._is_logged_in = False
+
+        kitchen, ops = Department("D-01", "Kitchen"), Department("D-02", "Operations")
+        hr.add_managed_department(kitchen)
+        hr.add_managed_department(ops)
+
+        staff = [
+            ("Manager", {"first_name": "Aisyah", "last_name": "Rahman", "salary": 5200.0,
+                         "shift_type": ShiftType.MORNING, "management_level": "Senior"},
+             kitchen, "aisyah@ems.my", "Mgr#12345"),
+            ("Cook", {"first_name": "Ben", "last_name": "Lim", "salary": 2600.0,
+                      "shift_type": ShiftType.MORNING,
+                      "food_safety_certification_number": "FS-2026-001"},
+             kitchen, "ben@ems.my", "Cook#1234"),
+            ("Attendant", {"first_name": "Chong", "last_name": "Wei", "salary": 2200.0,
+                           "shift_type": ShiftType.AFTERNOON, "work_station": "Counter 1"},
+             ops, "chong@ems.my", "Att#12345"),
+            ("Mechanic", {"first_name": "Dinesh", "last_name": "Raj", "salary": 3000.0,
+                          "shift_type": ShiftType.MORNING, "toolset": "Diagnostic kit"},
+             ops, "dinesh@ems.my", "Mech#1234"),
+        ]
+        hr._is_logged_in = True            # seeding only
+        manager = None
+        for role_type, details, dept, email, pw in staff:
+            contact = ContactInformation("012-3456789", "013-9876543", email, "Emergency Contact")
+            address = Address("Jalan Merdeka 1", "Sibu", "Sarawak", "96000", "Malaysia")
+            emp = hr.create_employee_profile(role_type, details, contact, address, dept, IP)
+            self.provision_account(emp, email, pw)
+            self.demo_accounts.append((role_type, email, pw))
+            if manager is None:
+                manager = emp
+            else:
+                hr.designate_supervisor(emp, manager, IP)
+            ShiftRoster.create_recurring(
+                emp, self.shifts[emp._shift_type], manager, today,
+                today + timedelta(days=13), f"R-{emp._employee_id}")
+        hr.configure_review_cycle(CycleType.ANNUAL, date(today.year, 1, 1),
+                                  date(today.year, 12, 31), IP)
+        hr._is_logged_in = False
+
+    # --------------------------------------------------------- login / reset
+    def verify_code(self, user):
+        for _ in range(3):
+            code = ask("Enter the 6-digit code from the email")
+            try:
+                user.verify_mfa(code)
+                return
+            except ValueError as err:
+                print(f"  X {err}")
+                if "no longer valid" in str(err):
+                    raise
+        raise ValueError("Too many incorrect codes. Please log in again.")
+
+    def step_up(self, user):
+        print("Extra verification (MFA) is required for this action.")
+        user.login(getpass.getpass("Password: "))
+        print("  (the line above simulates the email)")
+        self.verify_code(user)
+
+    def login_flow(self):
+        email = ask("Email")
+        password = getpass.getpass("Password: ")
+        user = next((u for u in self.users if u._email.lower() == email.lower()), None)
+        if user is None:
+            raise ValueError("Invalid email or password")
+        user.login(password)
+        print("  (the line above simulates the email)")
+        self.verify_code(user)
+        return user
+
+    def forgot_password(self):
+        email = ask("Account email")
+        user = next((u for u in self.users if u._email.lower() == email.lower()), None)
+        if user is not None:
+            user.forgot_password()
+            print("  (the line above simulates the email)")
+            token = ask("Paste the reset code")
+            new_pw = getpass.getpass("New password (min 8 characters): ")
+            user.reset_password(token, new_pw)
+            audit(user, user._user_id, "PASSWORD_RESET", "", "")
+            print("Password updated. You can log in now.")
+        else:
+            print("If that email exists, a reset code has been sent.")
+
+    def print_accounts(self):
+        print("\nDemo accounts (email / password):")
+        for role, email, pw in self.demo_accounts:
+            print(f"  {role:<20} {email:<28} {pw}")
+
+    def run(self):
+        print("=" * 56)
+        print("  Employee Management System (EMS)")
+        print("=" * 56)
+        self.print_accounts()
+        while True:
+            print("\n1. Log in\n2. Forgot password\n3. Show demo accounts\n0. Exit")
+            choice = input("> ").strip()
+            try:
+                if choice == "1":
+                    self.session(self.login_flow())
+                elif choice == "2":
+                    self.forgot_password()
+                elif choice == "3":
+                    self.print_accounts()
+                elif choice == "0":
+                    print("Goodbye.")
+                    return
+            except (ValueError, PermissionError) as err:
+                print(f"  X {err}")
+            except (KeyboardInterrupt, EOFError):
+                print("\nGoodbye.")
+                return
+
+    def session(self, user):
+        emp = self.employee_of(user)
+        if emp is not None and emp._employee_status == EmployeeStatus.TERMINATED:
+            user._is_logged_in = False
+            raise ValueError("This account has been deactivated")
+        print(f"\nWelcome, {user._email}  [{user._access_role._role_name if user._access_role else 'no role'}]")
+        try:
+            if isinstance(user, SuperAdministrator):
+                self.admin_menu(user)
+            elif isinstance(user, AuthorisedHRPersonnel):
+                self.hr_menu(user)
+            elif isinstance(emp, Manager):
+                self.manager_menu(user, emp)
+            elif emp is not None:
+                self.employee_menu(user, emp)
+            else:
+                print("No employee profile is linked to this account.")
+        finally:
+            user._is_logged_in = False
+            print("Logged out.")
+
+    # ============================================================ SUPER ADMIN
+    def admin_menu(self, admin):
+        run_menu("Super Administrator", [
+            ("Manage security and access", lambda: self.security_menu(admin)),
+            ("HR functions (employees, roles, performance, reports)", lambda: self.hr_menu(admin)),
+            ("View audit log", lambda: self.view_audit(admin)),
+        ], back="Log out")
+
+    def security_menu(self, admin):
+        run_menu("Security and access", [
+            ("List access roles", self.list_roles),
+            ("Create access role", lambda: self.create_role(admin)),
+            ("Assign role to a user", lambda: self.assign_role(admin)),
+            ("Add / update / remove a role permission", lambda: self.modify_permission(admin)),
+            ("Restrict Manager salary access", lambda: self.restrict_salary(admin)),
+            ("Send password reset to a user", lambda: self.reset_password(admin)),
+            ("List user accounts", self.list_users),
+        ])
+
+    def list_roles(self):
+        for r in self.roles:
+            perms = ", ".join(f"{p._module}({'R' if p._can_read else '-'}{'W' if p._can_write else '-'})"
+                              for p in r._permissions)
+            print(f"  {r._role_name:<22} salary R/W={r._can_read_salary}/{r._can_write_salary}"
+                  f" users={len(r._users)}\n      {perms}")
+
+    def list_users(self):
+        for u in self.users:
+            role = u._access_role._role_name if u._access_role else "-"
+            print(f"  {u._user_id:<8} {u._email:<30} {role}")
+
+    def _perm_inputs(self, module=None):
+        module = module or pick("Module", MODULES)
+        if module is None:
+            raise ValueError("Cancelled")
+        return module, ask_yes("  Can read?"), ask_yes("  Can write?")
+
+    def create_role(self, admin):
+        name = ask("Role name")
+        role = AccessRole(self.nid("ROLE"), name, ask_yes("Can read salary?"),
+                          ask_yes("Can write salary?"))
+        print("Add at least one permission.")
+        while True:
+            module, r, w = self._perm_inputs()
+            role.manage_permission("add", Permission(self.nid("PERM"), module, r, w))
+            if not ask_yes("Add another permission?"):
+                break
+        admin.manage_access_role("create", role, IP)
+        print(f"Role '{name}' created.")
+
+    def assign_role(self, admin):
+        user = pick("User", [u for u in self.users if u is not admin],
+                    lambda u: f"{u._email} (now: {u._access_role._role_name if u._access_role else '-'})")
+        role = user and pick("New role", self.roles, lambda r: r._role_name)
+        if not role:
+            return
+        admin.manage_access_role("assign", role, IP, user=user)
+        print(f"{user._email} is now '{role._role_name}'.")
+
+    def modify_permission(self, admin):
+        role = pick("Role", self.roles, lambda r: r._role_name)
+        action = role and pick("Action", ["add", "update", "remove"])
+        if not action:
+            return
+        if action == "add":
+            module, r, w = self._perm_inputs()
+            perm = Permission(self.nid("PERM"), module, r, w)
+        else:
+            old = pick("Permission", role._permissions,
+                       lambda p: f"{p._module} R={p._can_read} W={p._can_write}")
+            if old is None:
+                return
+            if action == "update":
+                _, r, w = self._perm_inputs(old._module)
+                perm = Permission(old._permission_id, old._module, r, w)
+            else:
+                perm = old
+        admin.modify_permission(role, action, perm, IP)
+        print("Permission changed.")
+
+    def restrict_salary(self, admin):
+        role = pick("Manager role", [r for r in self.roles if r._role_name == "Manager"],
+                    lambda r: f"{r._role_name} (read={r._can_read_salary}, write={r._can_write_salary})")
+        if role is None:
+            return
+        r, w = ask_yes("Allow reading salary?"), ask_yes("Allow editing salary?")
+        self.step_up(admin)
+        admin.restrict_manager_salary_access(role, r, w, IP)
+        print("Manager salary access updated.")
+
+    def reset_password(self, admin):
+        user = pick("User", self.users, lambda u: u._email)
+        if user is None:
+            return
+        admin.reset_user_password(user, IP)
+        print("  (the line above simulates the email to the user, who can use 'Forgot password')")
+
+    def view_audit(self, admin):
+        uid = ask("Filter by user ID (blank = all)", required=False) or None
+        rid = ask("Filter by record ID (blank = all)", required=False) or None
+        start = ask_date("From", required=False)
+        end = ask_date("To", required=False)
+        rows = admin.view_audit_log(uid, rid, start, end)
+        print(f"{len(rows)} entries (newest first, showing up to 40)")
+        for e in rows[:40]:
+            print(f"  {e['timestamp']:%Y-%m-%d %H:%M} {str(e['performed_by.user_id']):<7} "
+                  f"{e['action_type']:<24} {e['target_record_id'][:14]:<14} "
+                  f"{e['previous_value']!r} -> {e['new_value']!r}")
+
+    # ==================================================================== HR
+    def hr_menu(self, hr):
+        run_menu("HR", [
+            ("Employee profiles", lambda: self.core_menu(hr)),
+            ("Roles and hierarchy", lambda: self.hierarchy_menu(hr)),
+            ("Review cycles", lambda: self.cycle_menu(hr)),
+            ("Reports", lambda: self.report_menu(hr)),
+        ], back="Back / Log out")
+
+    def core_menu(self, hr):
+        run_menu("Employee profiles", [
+            ("List employees", lambda: [print("  " + elabel(e)) for e in self.employees]),
+            ("View a profile", lambda: self.view_profile(hr)),
+            ("Create a profile", lambda: self.create_employee(hr)),
+            ("Update name / salary / shift", lambda: self.update_employee(hr)),
+            ("Update contact details / address", lambda: self.update_contact(hr)),
+            ("Change employment status", lambda: self.change_status(hr)),
+            ("Manage documents", lambda: self.manage_docs(hr)),
+            ("Send document expiry alerts", self.send_doc_alerts),
+        ])
+
+    def view_profile(self, viewer, emp=None):
+        emp = emp or pick("Employee", self.employees, elabel)
+        if emp:
+            show(emp.view_profile(viewer))
+
+    def create_employee(self, hr):
+        role_type = pick("Role", list(ROLE_FIELDS))
+        if role_type is None:
+            return
+        field, field_label = ROLE_FIELDS[role_type]
+        first, last = ask("First name"), ask("Last name")
+        salary = ask_float("Monthly salary")
+        shift = pick("Default shift", [ShiftType.MORNING, ShiftType.AFTERNOON],
+                     lambda s: s.value.title())
+        extra = shift and ask(field_label)
+        dept = extra and pick("Department", self.departments, lambda d: d._department_name)
+        if not dept:
+            print("Cancelled.")
+            return
+        email = ask_email("Login email")
+        if any(u._email.lower() == email.lower() for u in self.users):
+            raise ValueError("That login email is already in use")
+        contact = ContactInformation(ask_phone("Mobile number"), ask_phone("Emergency contact number"),
+                                     ask_email("Personal email"), ask("Emergency contact name"))
+        address = Address(ask("Street"), ask("City"), ask("State"), ask("Postal code"),
+                          ask("Country", "Malaysia"))
+        details = {"first_name": first, "last_name": last, "salary": salary,
+                   "shift_type": shift, field: extra}
+        emp = hr.create_employee_profile(role_type, details, contact, address, dept, IP)
+        temp_pw = secrets.token_urlsafe(6) + "#1"
+        self.provision_account(emp, email, temp_pw, hr)
+        print(f"Created {emp._employee_id} ({role_type}, Active).")
+        print(f"Login: {email}  temporary password: {temp_pw}")
+
+    def update_employee(self, hr):
+        emp = pick("Employee", self.active_staff(), elabel)
+        if emp is None:
+            return
+        print("Leave blank to keep the current value.")
+        changes = {}
+        for field, label in (("first_name", "First name"), ("last_name", "Last name")):
+            v = ask(f"{label} [{getattr(emp, '_' + field)}]", required=False)
+            if v:
+                changes[field] = v
+        v = ask(f"Salary [{emp._salary}]", required=False)
+        if v:
+            changes["salary"] = float(v)
+        s = pick("New shift (cancel = keep)", [ShiftType.MORNING, ShiftType.AFTERNOON],
+                 lambda x: x.value.title())
+        if s:
+            changes["shift_type"] = s
+        if "salary" in changes:
+            self.step_up(hr)
+        hr.update_employee_profile(emp, changes, IP)
+        print("Profile updated.")
+
+    def update_contact(self, hr):
+        require(hr, "Employee", True)
+        emp = pick("Employee", self.active_staff(), elabel)
+        if emp is None:
+            return
+        if emp._contact_information is None:
+            raise ValueError("No contact information on record")
+        print("Leave blank to keep the current value.")
+        changes = {}
+        for f in ("mobile_number", "emergency_contact_number", "personal_email",
+                  "emergency_contact_name", "street", "city", "state", "postal_code", "country"):
+            v = ask(f.replace("_", " ").title(), required=False)
+            if v:
+                changes[f] = v
+        for field, old, new in emp._contact_information.update_information(changes):
+            audit(hr, emp._employee_id, f"UPDATE_CONTACT:{field}", str(old), str(new))
+        print("Contact details updated.")
+
+    def change_status(self, hr):
+        emp = pick("Employee", self.active_staff(), elabel)
+        status = emp and pick("New status", list(EmployeeStatus), lambda s: s.value)
+        if not status:
+            return
+        hr.manage_employee_status(emp, status, IP)
+        print(f"{emp._employee_id} is now {status.value}.")
+
+    def manage_docs(self, hr):
+        emp = pick("Employee", self.active_staff(), elabel)
+        action = emp and pick("Action", ["upload", "set_expiry", "remove"])
+        if not action:
+            return
+        if action == "upload":
+            doc = Document(self.nid("DOC"), ask("Document type (e.g. Certificate)"),
+                           ask("File name (.pdf/.jpg/.png)"), None, None)
+            expiry = ask_date("Expiry date", required=False)
+            hr.manage_documentation("upload", emp, doc, IP, expiry)
+        else:
+            doc = pick("Document", emp._documents,
+                       lambda d: f"{d._file_name} (expires {d._expiry_date})")
+            if doc is None:
+                return
+            expiry = ask_date("New expiry date") if action == "set_expiry" else None
+            hr.manage_documentation(action, emp, doc, IP, expiry)
+        print("Done. Expiry alerts are set 30 days before expiry.")
+
+    def send_doc_alerts(self):
+        sent = 0
+        for e in self.employees:
+            for d in e._documents:
+                if d._alert is not None and d._alert.send_alert(d._file_name, d._expiry_date):
+                    sent += 1
+                    print(f"   (for {e._first_name} {e._last_name})")
+        print(f"{sent} alert(s) sent.")
+
+    def hierarchy_menu(self, hr):
+        run_menu("Roles and hierarchy", [
+            ("Change an employee's role", lambda: self.change_role(hr)),
+            ("Move employee to another department", lambda: self.move_department(hr)),
+            ("Designate a supervisor", lambda: self.set_supervisor(hr)),
+            ("Add a department", lambda: self.add_department(hr)),
+            ("View hierarchy", self.view_hierarchy),
+        ])
+
+    def change_role(self, hr):
+        emp = pick("Employee", self.active_staff(), elabel)
+        role_type = emp and pick("New role", list(ROLE_FIELDS))
+        if not role_type:
+            return
+        field, label = ROLE_FIELDS[role_type]
+        new = hr.manage_role(emp, role_type, {field: ask(label)}, IP)
+        self.sync_default_role(new)
+        print(f"{new._employee_id} is now a {type(new).__name__}.")
+
+    def move_department(self, hr):
+        emp = pick("Employee", self.active_staff(), elabel)
+        dept = emp and pick("New department", self.departments, lambda d: d._department_name)
+        if dept:
+            hr.manage_hierarchy(emp, dept, IP)
+            print("Moved.")
+
+    def set_supervisor(self, hr):
+        emp = pick("Employee", self.active_staff(), elabel)
+        mgrs = [e for e in self.active_staff() if isinstance(e, Manager) and e is not emp]
+        boss = emp and pick("Supervisor (Manager)", mgrs, elabel)
+        if boss:
+            hr.designate_supervisor(emp, boss, IP)
+            print("Supervisor set.")
+
+    def add_department(self, hr):
+        require(hr, "Department", True)
+        name = ask("Department name")
+        if any(d._department_name.lower() == name.lower() for d in self.departments):
+            raise ValueError("Department already exists")
+        hr.add_managed_department(Department(self.nid("D"), name))
+        audit(hr, name, "CREATE_DEPARTMENT", "", name)
+        print("Department added.")
+
+    def view_hierarchy(self):
+        for d in self.departments:
+            print(f"\n{d._department_name}")
+            for e in d._employees:
+                boss = e._supervisor
+                print(f"  {elabel(e)}  -> reports to "
+                      f"{boss._first_name + ' ' + boss._last_name if boss else '-'}")
+
+    def cycle_menu(self, hr):
+        run_menu("Review cycles", [
+            ("Configure a review cycle", lambda: self.configure_cycle(hr)),
+            ("List review cycles", lambda: [print(f"  {c._cycle_id} {c._cycle_type.value} "
+                                                   f"{c._start_date} to {c._end_date}, "
+                                                   f"{len(c._reviews)} review(s)")
+                                            for c in self.cycles()]),
+        ])
+
+    def configure_cycle(self, hr):
+        ctype = pick("Cycle type", list(CycleType), lambda c: c.value.replace("_", "-").title())
+        if ctype is None:
+            return
+        hr.configure_review_cycle(ctype, ask_date("Start date"), ask_date("End date"), IP)
+        print("Review cycle configured.")
+
+    def report_menu(self, hr):
+        run_menu("Reports", [
+            ("Generate Employee Accounting Report (needs MFA)", lambda: self.make_report(hr, ReportType.ACCOUNTING)),
+            ("Generate Staffing Report", lambda: self.make_report(hr, ReportType.STAFFING)),
+            ("Export a generated report (PDF / CSV)", lambda: self.export(hr)),
+        ])
+
+    def make_report(self, hr, rtype):
+        if rtype == ReportType.ACCOUNTING:
+            self.step_up(hr)
+        start, end = ask_date("Period start"), ask_date("Period end")
+        report = hr.generate_report(rtype, start, end, IP)
+        print("\n" + report._format_report_text())
+
+    def export(self, hr):
+        report = pick("Report", hr._reports,
+                      lambda r: f"{type(r).__name__} {r._period_start} to {r._period_end} ({r._report_id[:8]})")
+        fmt = report and pick("Format", ["PDF", "CSV"])
+        if not fmt:
+            return
+        data = hr.export_report(report, fmt, IP)
+        folder = os.path.join(os.path.dirname(os.path.abspath(__file__)), "exports")
+        os.makedirs(folder, exist_ok=True)
+        path = os.path.join(folder, f"{type(report).__name__}_{report._report_id[:8]}.{fmt.lower()}")
+        if fmt == "PDF":
+            with open(path, "wb") as f:
+                f.write(data)
+        else:
+            with open(path, "w", newline="", encoding="utf-8") as f:
+                f.write(data)
+        print(f"Saved to {path}")
+
+    # ================================================================ MANAGER
+    def manager_menu(self, user, mgr):
+        run_menu(f"Manager - {mgr._first_name}", [
+            ("My team: view profiles", lambda: self.team_profiles(user, mgr)),
+            ("Manage shifts and schedule", lambda: self.shift_menu(user, mgr)),
+            ("Review leave requests", lambda: self.review_leave(user, mgr)),
+            ("Track performance and discipline", lambda: self.perf_menu(user, mgr)),
+            ("Review attendance (flag missed clock-in/out)", lambda: self.review_attendance(user, mgr)),
+            ("Scheduled reports", lambda: self.schedule_menu(user, mgr)),
+            ("My own attendance and leave", lambda: self.employee_menu(user, mgr)),
+        ], back="Log out")
+
+    def team_profiles(self, user, mgr):
+        self.view_profile(user, pick("Team member", self.team(mgr), elabel))
+
+    # ----- shifts
+    def shift_menu(self, user, mgr):
+        run_menu("Shifts and schedule", [
+            ("View daily roster", lambda: self.daily_roster(mgr)),
+            ("Assign / change a shift", lambda: self.assign_shift(user, mgr)),
+            ("Swap two shifts (same date)", lambda: self.swap_shift(user, mgr)),
+            ("Mark an employee unavailable", lambda: self.mark_unavailable(user, mgr)),
+            ("Create recurring shifts", lambda: self.recurring(user, mgr)),
+            ("View coverage alerts", lambda: self.show_alerts(mgr)),
+        ])
+
+    def scope(self, mgr):
+        return [mgr] + self.team(mgr)
+
+    def daily_roster(self, mgr):
+        d = ask_date("Date", "today")
+        rows = ShiftRoster("VIEW", d, False, False).view_shift_roster(d, self.scope(mgr))
+        if not rows:
+            print("  No roster entries for that date.")
+        for r in rows:
+            label = r["shift_type"] or "UNAVAILABLE"
+            times = f"{r['start_time']:%H:%M}-{r['end_time']:%H:%M}" if r["start_time"] else ""
+            print(f"  {label:<12} {r['employee_name']:<18} {r['role']:<10} {times}"
+                  f"{'  (override)' if r['is_override'] else ''}")
+
+    def assign_shift(self, user, mgr):
+        emp = pick("Employee", self.scope(mgr), elabel)
+        d = emp and ask_date("Date")
+        stype = d and pick("Shift", [ShiftType.MORNING, ShiftType.AFTERNOON], lambda s: s.value.title())
+        if not stype:
+            return
+        shift = self.shifts[stype]
+        roster = next((r for r in emp._shift_rosters if r._date == d), None) \
+            or ShiftRoster(self.nid("R"), d, False, False)
+        old = roster._shift._shift_id if roster._shift else ""
+        try:
+            roster.manage_shift(emp, shift, mgr, "assign")
+        except ValueError as err:
+            if "override" in str(err) and ask_yes(f"{err}. Override?"):
+                roster.manage_shift(emp, shift, mgr, "override")
+            else:
+                raise
+        audit(user, roster._roster_id, "ASSIGN_SHIFT", old, shift._shift_id)
+        print("Roster updated.")
+        for alert in roster.check_coverage(required_roles=("Cook",), managers=[mgr]):
+            print(f"  ! Coverage warning: {alert._message}")
+
+    def rosters_on(self, mgr, d):
+        return [r for e in self.scope(mgr) for r in e._shift_rosters
+                if r._date == d and r._shift is not None and not r._is_unavailable]
+
+    def swap_shift(self, user, mgr):
+        d = ask_date("Date")
+        label = lambda r: f"{r._employee._first_name} {r._employee._last_name} - {r._shift._shift_type.value.title()}"
+        first = pick("First entry", self.rosters_on(mgr, d), label)
+        second = first and pick("Swap with", [r for r in self.rosters_on(mgr, d) if r is not first], label)
+        if not second:
+            return
+        first.manage_shift(action="swap", other_roster=second)
+        audit(user, first._roster_id, "SWAP_SHIFT", second._roster_id, first._roster_id)
+        print("Shifts swapped (both marked as override).")
+
+    def mark_unavailable(self, user, mgr):
+        emp = pick("Employee", self.scope(mgr), elabel)
+        d = emp and ask_date("Date")
+        if not d:
+            return
+        roster = next((r for r in emp._shift_rosters if r._date == d), None) \
+            or ShiftRoster(self.nid("R"), d, False, False)
+        roster.manage_shift(emp, None, mgr, "unavailable")
+        audit(user, roster._roster_id, "MARK_UNAVAILABLE", "", str(d))
+        print("Marked unavailable.")
+
+    def recurring(self, user, mgr):
+        emp = pick("Employee", self.scope(mgr), elabel)
+        stype = emp and pick("Shift", [ShiftType.MORNING, ShiftType.AFTERNOON], lambda s: s.value.title())
+        if not stype:
+            return
+        start, end = ask_date("Start date"), ask_date("End date")
+        days = tuple(range(5)) if ask_yes("Weekdays only (Mon-Fri)?") else tuple(range(7))
+        made = ShiftRoster.create_recurring(emp, self.shifts[stype], mgr, start, end,
+                                            self.nid("RC"), days)
+        audit(user, emp._employee_id, "RECURRING_SHIFTS", "", f"{len(made)} from {start} to {end}")
+        print(f"{len(made)} roster entries created.")
+
+    def show_alerts(self, mgr):
+        if not mgr._coverage_alerts:
+            print("  No coverage alerts.")
+        for a in mgr._coverage_alerts:
+            print(f"  {a._date} {a._shift_type.value}: {a._message}")
+
+    # ----- leave
+    def mark_leave_rosters(self, mgr, req):
+        emp = req._employee
+        rosters, d = [], req._start_date
+        while d <= req._end_date:
+            roster = next((r for r in emp._shift_rosters if r._date == d), None) \
+                or ShiftRoster(self.nid("R"), d, False, False)
+            roster.manage_shift(emp, None, mgr, "unavailable")
+            rosters.append(roster)
+            d += timedelta(days=1)
+        req._shift_rosters = rosters
+
+    def approve_leave(self, user, mgr, req):
+        if isinstance(req, AnnualLeave) and not req._leave_balance.check_balance(req.get_day_count()):
+            raise ValueError("Employee has insufficient annual leave balance")
+        self.mark_leave_rosters(mgr, req)
+        mgr.manage_leave(req, "approve", manager=mgr)
+        audit(user, req._request_id, "LEAVE_APPROVED", "PENDING", "APPROVED")
+        print(f"Employee notified. Roster marked unavailable for {req.get_day_count()} day(s).")
+
+    def review_leave(self, user, mgr):
+        pending = [r for e in self.team(mgr) for r in e._leave_requests
+                   if r._status == LeaveStatus.PENDING]
+        req = pick("Pending requests", pending, lambda r: (
+            f"{r._request_id} {r._employee._first_name} {r._employee._last_name} "
+            f"{r._leave_type.value.title()} {r._start_date} to {r._end_date} ({r.get_day_count()}d)"))
+        action = req and pick("Decision", ["approve", "reject", "modify dates"])
+        if not action:
+            return
+        if action == "approve":
+            self.approve_leave(user, mgr, req)
+        elif action == "reject":
+            mgr.manage_leave(req, "reject", manager=mgr)
+            audit(user, req._request_id, "LEAVE_REJECTED", "PENDING", "REJECTED")
+            print("Request rejected. Employee notified.")
+        else:
+            mgr.manage_leave(req, "modify", start_date=ask_date("New start date"),
+                             end_date=ask_date("New end date"))
+            audit(user, req._request_id, "LEAVE_MODIFIED", "", f"{req._start_date} to {req._end_date}")
+            print("Dates modified. Employee notified.")
+            if ask_yes("Approve the modified request now?"):
+                self.approve_leave(user, mgr, req)
+
+    # ----- performance and discipline
+    def perf_menu(self, user, mgr):
+        run_menu("Performance and discipline", [
+            ("Log a performance review", lambda: self.log_review(user, mgr)),
+            ("Log a disciplinary incident / warning", lambda: self.log_incident(user, mgr)),
+            ("View an employee's history", lambda: self.history(mgr)),
+        ])
+
+    def log_review(self, user, mgr):
+        if not self.cycles():
+            raise ValueError("HR has not configured a review cycle yet")
+        emp = pick("Employee", self.team(mgr), elabel)
+        cycle = emp and pick("Review cycle", self.cycles(),
+                             lambda c: f"{c._cycle_type.value} {c._start_date} to {c._end_date}")
+        if not cycle:
+            return
+        print(f"Criteria {CRITERIA_HINT[type(emp).__name__]} (blank criteria = finish)")
+        scores = {}
+        while True:
+            crit = ask("Criteria", required=False)
+            if not crit:
+                break
+            score = ask_int("Score (0-100)")
+            if not 0 <= score <= 100:
+                print("  Score must be 0 to 100.")
+                continue
+            scores[crit] = score
+        if not scores:
+            raise ValueError("Add at least one score")
+        review = PerformanceReview(self.nid("PR"), date.today(), 0.0, "")
+        review._employee, review._manager, review._review_cycle = emp, mgr, cycle
+        mgr.log_performance(review, scores, ask("Comment", required=False))
+        review.log_performance()
+        cycle._reviews.append(review)
+        audit(user, review._review_id, "LOG_PERFORMANCE", "", f"{emp._employee_id}: {review._overall_score}")
+        print(f"Saved. Overall score: {review._overall_score}")
+
+    def log_incident(self, user, mgr):
+        emp = pick("Employee", self.team(mgr), elabel)
+        if emp is None:
+            return
+        incident = DisciplinaryIncident(self.nid("INC"), ask("Incident type (e.g. Tardiness)"),
+                                        date.today(), ask("Description"))
+        incident._employee, incident._logged_by = emp, mgr
+        mgr.log_disciplinary_incident(incident)
+        wtype = pick("Issue a warning?", list(WarningType), lambda w: w.value.title())
+        if wtype:
+            warning = Warning(self.nid("WRN"), wtype, date.today(), "")
+            warning.issue_warning()
+            ack = ask("Signed acknowledgement file (blank = later)", required=False)
+            if ack:
+                warning.upload_acknowledgement(ack)
+            incident._warnings.append(warning)
+        audit(user, incident._incident_id, "LOG_INCIDENT", "", f"{emp._employee_id}: {incident._incident_type}")
+        print("Incident saved.")
+
+    def history(self, mgr):
+        emp = pick("Employee", self.team(mgr), elabel)
+        if emp is None:
+            return
+        print("Reviews:")
+        for r in emp._performance_reviews:
+            print(f"  {r._review_date}  overall {r._overall_score}  {r._comment}")
+        print("Incidents:")
+        for i in emp._disciplinary_incidents:
+            w = ", ".join(x._warning_type.value for x in i._warnings) or "no warning"
+            print(f"  {i._date}  {i._incident_type}: {i._description} ({w})")
+
+    # ----- attendance review (use case E1) and scheduled reports
+    def review_attendance(self, user, mgr):
+        d = ask_date("Date to review", "today")
+        now = datetime.now()
+        for e in self.team(mgr):
+            roster = next((r for r in e._shift_rosters
+                           if r._date == d and r._shift and not r._is_unavailable), None)
+            if roster is None:
+                continue
+            att = next((a for a in e._attendance_records if a._date == d), None)
+            if att is None:
+                att = Attendance(self.nid("ATT"), d, None, None, None, 0.0)
+                att._employee, att._shift_roster = e, roster
+                e._attendance_records.append(att)
+            name = f"{e._first_name} {e._last_name}"
+            if att._clock_in and att._clock_out:
+                print(f"  OK       {name}: {att._working_status.value}, OT {att._overtime} h")
+                continue
+            over = d < now.date() or (d == now.date() and now.time() > roster._shift._time_end)
+            if not over:
+                print(f"  PENDING  {name}: shift not finished yet")
+            elif any(i._incident_type == "Missed clock in/out" and i._date == d
+                     for i in e._disciplinary_incidents):
+                print(f"  FLAGGED  {name}: incident already logged")
+            else:
+                inc = att.check_missing(self.nid("INC"))
+                inc._logged_by = mgr
+                mgr._logged_incidents.append(inc)
+                audit(user, inc._incident_id, "LOG_INCIDENT", "", f"{e._employee_id}: missed clock in/out")
+                print(f"  FLAGGED  {name}: missing clock-in/out, incident {inc._incident_id} logged")
+
+    def schedule_menu(self, user, mgr):
+        run_menu("Scheduled reports", [
+            ("Configure a schedule", lambda: self.configure_schedule(user, mgr)),
+            ("Run schedules that are due", lambda: self.run_schedules(mgr)),
+            ("List my schedules", lambda: [print(f"  {s._schedule_id} {s._report_type.value} "
+                                                  f"{s._frequency.value} next {s._next_run_date} "
+                                                  f"-> {', '.join(s._recipient_email)}")
+                                           for s in mgr._report_schedules]),
+        ])
+
+    def configure_schedule(self, user, mgr):
+        rtype = pick("Report type", list(ReportType), lambda r: r.value.title())
+        freq = rtype and pick("Frequency", list(Frequency), lambda f: f.value.title())
+        if not freq:
+            return
+        emails = [x.strip() for x in ask("Recipient emails (comma separated)").split(",")]
+        first_run = ask_date("First run date", "today")
+        if rtype == ReportType.ACCOUNTING:
+            self.step_up(user)
+        schedule = ReportSchedule(self.nid("SCH"), rtype, freq, emails, first_run,
+                                  rtype == ReportType.ACCOUNTING)
+        mgr.schedule_report(schedule)
+        audit(user, schedule._schedule_id, "SCHEDULE_REPORT", "", f"{rtype.value} {freq.value}")
+        print("Schedule saved.")
+
+    def run_schedules(self, mgr):
+        ran = 0
+        for s in mgr._report_schedules:
+            report = s.run_scheduled(date.today())
+            if report is not None:
+                ran += 1
+                msg = s._email_queue[-1]
+                print(f"  Emailed '{msg['subject']}' to {', '.join(msg['recipients'])}")
+        print(f"{ran} schedule(s) ran.")
+
+    # ================================================================ EMPLOYEE
+    def employee_menu(self, user, emp):
+        run_menu(f"Employee - {emp._first_name}", [
+            ("My profile", lambda: self.view_profile(user, emp)),
+            ("My upcoming shifts", lambda: self.my_shifts(emp)),
+            ("Clock in", lambda: self.clock_in(emp)),
+            ("Clock out", lambda: self.clock_out(emp)),
+            ("My attendance history", lambda: self.my_attendance(emp)),
+            ("Submit a leave request", lambda: self.submit_leave(emp)),
+            ("My leave balance and requests", lambda: self.my_leave(emp)),
+        ], back="Back / Log out")
+
+    def my_shifts(self, emp):
+        rows = sorted((r for r in emp._shift_rosters if r._date >= date.today()), key=lambda r: r._date)
+        if not rows:
+            print("  No upcoming shifts.")
+        for r in rows[:14]:
+            what = ("UNAVAILABLE (leave)" if r._is_unavailable
+                    else f"{r._shift._shift_type.value.title()} {r._shift._time_start:%H:%M}-{r._shift._time_end:%H:%M}")
+            print(f"  {r._date:%a %Y-%m-%d}  {what}")
+
+    def clock_in(self, emp):
+        d = date.today()
+        roster = next((r for r in emp._shift_rosters
+                       if r._date == d and r._shift and not r._is_unavailable), None)
+        if roster is None:
+            raise ValueError("You have no shift assigned today")
+        att = next((a for a in emp._attendance_records if a._date == d), None)
+        if att is not None and att._clock_in is not None:
+            raise ValueError("You have already clocked in today")
+        when = ask_time("Clock-in time")
+        if att is None:
+            att = Attendance(self.nid("ATT"), d, None, None, None, 0.0)
+            att._employee, att._shift_roster = emp, roster
+            emp._attendance_records.append(att)
+        att.clock_in(when)
+
+    def clock_out(self, emp):
+        att = next((a for a in emp._attendance_records
+                    if a._date == date.today() and a._clock_in is not None), None)
+        if att is None:
+            raise ValueError("You have not clocked in today")
+        att.clock_out(ask_time("Clock-out time"))
+
+    def my_attendance(self, emp):
+        if not emp._attendance_records:
+            print("  No attendance records.")
+        for a in sorted(emp._attendance_records, key=lambda a: a._date):
+            cin = f"{a._clock_in:%H:%M}" if a._clock_in else "--:--"
+            cout = f"{a._clock_out:%H:%M}" if a._clock_out else "--:--"
+            status = a._working_status.value if a._working_status else "-"
+            print(f"  {a._date}  in {cin}  out {cout}  {status}  OT {a._overtime} h")
+
+    def submit_leave(self, emp):
+        ltype = pick("Leave type", list(LeaveType), lambda t: t.value.title())
+        if ltype is None:
+            return
+        start, end = ask_date("Start date"), ask_date("End date")
+        cls = {LeaveType.ANNUAL: AnnualLeave, LeaveType.SICK: SickLeave,
+               LeaveType.UNPAID: UnpaidLeave}[ltype]
+        req = cls(self.nid("LR"), ltype, start, end, LeaveStatus.PENDING, date.today())
+        req._employee = emp
+        req._leave_balance = emp._leave_balances[-1] if emp._leave_balances else None
+        if req.get_day_count() <= 0:
+            raise ValueError("End date must be after start date")
+        if ltype == LeaveType.ANNUAL and (req._leave_balance is None
+                                          or not req._leave_balance.check_balance(req.get_day_count())):
+            raise ValueError("Insufficient annual leave balance")
+        req.submit()
+        if emp._supervisor is None:
+            print("  Note: you have no supervisor yet; HR must assign one before this can be reviewed.")
+
+    def my_leave(self, emp):
+        for b in emp._leave_balances:
+            print(f"  {b._year}: {b.get_remaining()} day(s) left of {b._accrued_days}")
+        for r in emp._leave_requests:
+            print(f"  {r._request_id} {r._leave_type.value.title()} {r._start_date} to "
+                  f"{r._end_date}: {r._status.value}")
+
+
+def main():
+    """Entry point: builds the system (with seed data) and starts the login screen."""
+    app = EMSApp()
+    app.run()
+
+
 if __name__ == "__main__":
-    print("Hello World")
+    main()
