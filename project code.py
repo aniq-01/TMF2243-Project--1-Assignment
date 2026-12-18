@@ -382,14 +382,13 @@ class AuthorisedHRPersonnel(User):
         # access check
         if not self._is_logged_in or self._access_role is None:
             raise PermissionError("Not authorised")
-        
-        if not any(p._module == "Employee" and p._can_write for p in self._access_role._permissions):
+        if not any(p._module == "Employee" and p._can_write
+                   for p in self._access_role._permissions):
             raise PermissionError("Write access denied")
 
         # validation (all checks run before anything changes)
         if employee not in self._managed_employees:
             raise ValueError("Employee is not managed by this user")
-        
         if not changes:
             raise ValueError("No changes given")
 
@@ -406,7 +405,6 @@ class AuthorisedHRPersonnel(User):
             salary = changes["salary"]
             if not isinstance(salary, (int, float)) or salary < 0:
                 raise ValueError("Salary must be a number of 0 or more")
-            
         if "shift_type" in changes and not isinstance(changes["shift_type"], ShiftType):
             raise ValueError("Invalid shift type")
 
@@ -417,7 +415,9 @@ class AuthorisedHRPersonnel(User):
                 continue
             setattr(employee, f"_{field}", new_value)
 
-            entry = Audit(str(uuid.uuid4()), employee._employee_id, datetime.now(), ip, f"UPDATE_EMPLOYEE:{field}", str(old_value), str(new_value))
+            entry = Audit(str(uuid.uuid4()), employee._employee_id, datetime.now(),
+                          ip, f"UPDATE_EMPLOYEE:{field}", str(old_value),
+                          str(new_value))
             entry._performed_by = self
             entry.log_change()
 
@@ -427,21 +427,19 @@ class AuthorisedHRPersonnel(User):
         # access check
         if not self._is_logged_in or self._access_role is None:
             raise PermissionError("Not authorised")
-        
-        if not any(p._module == "Employee" and p._can_write for p in self._access_role._permissions):
+        if not any(p._module == "Employee" and p._can_write
+                   for p in self._access_role._permissions):
             raise PermissionError("Write access denied")
 
         # validation
         if employee not in self._managed_employees:
             raise ValueError("Employee is not managed by this user")
-        
         if not isinstance(new_status, EmployeeStatus):
             raise ValueError("Invalid employee status")
 
         old_status = employee._employee_status
         if old_status == new_status:
             return employee
-        
         if old_status == EmployeeStatus.TERMINATED:
             raise ValueError("A terminated employee's status cannot change")
 
@@ -458,7 +456,8 @@ class AuthorisedHRPersonnel(User):
             ]
 
         # audit
-        entry = Audit(str(uuid.uuid4()), employee._employee_id, datetime.now(), ip, "CHANGE_STATUS", old_status.name, new_status.name)
+        entry = Audit(str(uuid.uuid4()), employee._employee_id, datetime.now(),
+                      ip, "CHANGE_STATUS", old_status.name, new_status.name)
         entry._performed_by = self
         entry.log_change()
         return employee
